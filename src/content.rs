@@ -1001,9 +1001,16 @@ pub fn build_segment(dir: &Path, id: u64, docs: &Docs, range: std::ops::Range<us
                     ahead.push_back((docs.items[j].2 > 0).then(|| open_ahead(docs.path(j))).flatten());
                 }
                 buf.clear();
-                let text = (ahead.pop_front().flatten())
-                    .and_then(|f| f.take(MAX_REPO_FILE + 1).read_to_end(&mut buf).ok())
-                    .is_some_and(|n| n as u64 <= MAX_REPO_FILE && is_text(&buf));
+                // A file that could not be opened or read is omitted. A buffer that was
+                // read and is not text stays, so the next sync does not retry it.
+                // An empty file (never opened, above) stays a document holding nothing.
+                let opened = ahead.pop_front().flatten();
+                let text = if docs.items[i].2 == 0 {
+                    false
+                } else {
+                    let Some(n) = opened.and_then(|f| f.take(MAX_REPO_FILE + 1).read_to_end(&mut buf).ok()) else { continue };
+                    n as u64 <= MAX_REPO_FILE && is_text(&buf)
+                };
                 let holds = if !text {
                     Holds::Nothing
                 } else {
@@ -1418,6 +1425,8 @@ fn skipped(rel: &[u8], name: &[u8], holds: impl Fn(&[u8]) -> bool) -> bool {
 /// holds that folder (then its ignore files decide, see `Scope`)? Cheap: it
 /// touches the disk only to look for a repo above a skipped folder.
 pub fn in_scope(path: &[u8], home: &[u8]) -> bool {
+    // "/" is the whole disk. An empty prefix keeps the path's own leading slash as the one separator.
+    let home = if home == b"/" { &b""[..] } else { home };
     let Some(rest) = path.strip_prefix(home) else { return false };
     if !rest.is_empty() && rest[0] != b'/' {
         return false;
@@ -3287,7 +3296,23 @@ struct Probes {
 /// Does the pattern hold a non-ASCII letter with another case (é, É)? A
 /// case-insensitive match may then hold other bytes for it.
 fn cased(pattern: &str) -> bool {
-    pattern.chars().any(|c| !c.is_ascii() && !c.to_lowercase().eq(c.to_uppercase()))
+    pattern.chars().any(is_cased)
+}
+
+fn is_cased(c: char) -> bool {
+    !c.is_ascii() && !c.to_lowercase().eq(c.to_uppercase())
+}
+
+/// `cased` for a parsed regex, so escapes like `\u00e9` count too.
+fn hir_cased(h: &Hir) -> bool {
+    match h.kind() {
+        HirKind::Empty | HirKind::Look(_) | HirKind::Class(Class::Bytes(_)) => false,
+        HirKind::Literal(l) => String::from_utf8_lossy(&l.0).chars().any(is_cased),
+        HirKind::Class(Class::Unicode(u)) => u.ranges().iter().any(|r| (r.start().max('\u{80}')..=r.end()).any(is_cased)),
+        HirKind::Capture(c) => hir_cased(&c.sub),
+        HirKind::Repetition(r) => hir_cased(&r.sub),
+        HirKind::Concat(hs) | HirKind::Alternation(hs) => hs.iter().any(hir_cased),
+    }
 }
 
 /// How a pattern's letter case matters.
@@ -3460,16 +3485,22 @@ impl Grep {
     }
 
     fn plan(&self) -> TQ {
-        let q = match self.mode {
+        let (q, folds_non_ascii) = match self.mode {
             // Exactly the docs that define it (plus rare hash collisions,
             // which reading the file weeds out).
-            GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) => return TQ::Tri(symbol_key(self.pattern.as_bytes())),
-            GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
-            GrepMode::Regex => regex_syntax::Parser::new().parse(&self.pattern).map_or(TQ::All, |h| regex_plan(&h)),
+            // An insensitive symbol search folds through the trigram index. Smart case stays on the exact name.
+            GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) && !self.case_insensitive => {
+                return TQ::Tri(symbol_key(self.pattern.as_bytes()));
+            }
+            GrepMode::Literal | GrepMode::Symbol => (literal_plan(self.pattern.as_bytes()), cased(&self.pattern)),
+            GrepMode::Regex => match regex_syntax::Parser::new().parse(&self.pattern) {
+                Ok(h) => (regex_plan(&h), hir_cased(&h)),
+                Err(_) => (TQ::All, false),
+            },
         };
         // The index folds ASCII only: a non-ASCII letter's other case is
         // other bytes.
-        if self.case_insensitive && cased(&self.pattern) { ascii_only(q) } else { q }
+        if self.case_insensitive && folds_non_ascii { ascii_only(q) } else { q }
     }
 }
 
@@ -3784,7 +3815,7 @@ fn lines_at(g: &Grep, buf: &[u8], found: impl Iterator<Item = (usize, usize)>) -
             counted = start;
             ls = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
             le = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |p| start + p);
-            raw = &buf[ls..le.min(ls + 400)];
+            raw = cap_line(&buf[ls..le]);
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             lines.push((line_no, text.trim_end().to_string()));
@@ -3818,7 +3849,8 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             let m = re.find_at(buf, at.min(buf.len())).filter(|_| at <= buf.len())?;
             // (As find_iter: no empty match where the last one ended.)
             if m.is_empty() && last == Some(m.end()) {
-                at += 1;
+                // Step a whole character, not into the middle of one.
+                at += 1 + buf.get(at + 1..).unwrap_or(&[]).iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
                 continue;
             }
             if memchr::memchr(b'\n', m.as_bytes()).is_none() {
@@ -3840,7 +3872,19 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
 
 /// A line as shown: its first 400 bytes, trailing space trimmed.
 fn shown(line: &[u8]) -> String {
-    String::from_utf8_lossy(&line[..line.len().min(400)]).trim_end().to_string()
+    String::from_utf8_lossy(cap_line(line)).trim_end().to_string()
+}
+
+/// The first 400 bytes of a line, cut before a character that would not fit.
+fn cap_line(line: &[u8]) -> &[u8] {
+    if line.len() <= 400 {
+        return line;
+    }
+    let mut cut = 400;
+    while cut > 397 && line[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    &line[..cut]
 }
 
 /// Up to `n` lines before the line starting at `ls`, in order.
@@ -4864,6 +4908,76 @@ mod tests {
         }
     }
 
+    /// `HOME=/` is the whole disk. A path under it is in the content index.
+    #[test]
+    fn root_home_includes_absolute_paths() {
+        assert!(in_scope(b"/", b"/"));
+        assert!(in_scope(b"/Users/me/a.txt", b"/"));
+        assert!(!in_scope(b"relative", b"/"));
+        assert!(in_scope(b"/Users/me/a.txt", b"/Users/me"));
+        assert!(!in_scope(b"/Users/me2/a.txt", b"/Users/me"));
+    }
+
+    /// `case: insensitive` symbol search finds `fn Foo`. Smart case stays exact.
+    #[test]
+    fn symbol_search_folds_when_asked() {
+        let d = std::env::temp_dir().join(format!("fsearch-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let p = d.join("a.rs");
+        let text = "fn Foo() {}\n";
+        std::fs::write(&p, text).unwrap();
+        let mut docs = Docs::default();
+        docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let found = |mut g: Grep| {
+            g.budget = None;
+            !c.search(&g, &Query::parse("", "/h").unwrap()).files.is_empty()
+        };
+        let hit = (
+            found(Grep::with_case("foo", GrepMode::Symbol, Case::Insensitive).unwrap()),
+            found(Grep::new("foo", GrepMode::Symbol).unwrap()),
+            found(Grep::with_case("Foo", GrepMode::Symbol, Case::Sensitive).unwrap()),
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(hit, (true, false, true));
+    }
+
+    /// A file that could not be read is left out. One that was read and is not text stays.
+    #[test]
+    fn failed_read_is_not_stored() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fsearch-readfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let good = d.join("good.txt");
+        let bad = d.join("bad.txt");
+        let bin = d.join("bin.dat");
+        std::fs::write(&good, "hello\n").unwrap();
+        std::fs::write(&bad, "secret\n").unwrap();
+        std::fs::write(&bin, b"a\0b\0c").unwrap();
+        let mut perms = std::fs::metadata(&bad).unwrap().permissions();
+        perms.set_mode(0o0);
+        std::fs::set_permissions(&bad, perms.clone()).unwrap();
+        let mut docs = Docs::default();
+        docs.push(good.as_os_str().as_bytes(), 6, 1);
+        docs.push(bad.as_os_str().as_bytes(), 7, 1);
+        docs.push(bin.as_os_str().as_bytes(), 5, 1);
+        docs.sort();
+        let seg = build_segment(&d, 1, &docs, 0..docs.len()).unwrap();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&bad, perms).unwrap();
+        let paths: Vec<Vec<u8>> = seg.all_paths().collect();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(paths.iter().any(|p| p.ends_with(b"good.txt")));
+        assert!(paths.iter().any(|p| p.ends_with(b"bin.dat")), "a read that is not text was dropped");
+        assert!(paths.iter().all(|p| !p.ends_with(b"bad.txt")), "a failed read was stored");
+    }
+
     /// Bits past the last doc in a `.dead` file (it is only ever written
     /// whole, so a corrupt one) are not counted as dead docs.
     #[test]
@@ -4871,6 +4985,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("fsearch-dead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        // `/var` is a symlink. The indexer opens with O_NOFOLLOW_ANY, so the
+        // path has to be canonical or the file is omitted as unreadable.
+        let d = d.canonicalize().unwrap();
         let p = d.join("a.txt");
         std::fs::write(&p, "text\n").unwrap();
         let mut docs = Docs::default();
@@ -4881,5 +4998,58 @@ mod tests {
         let seg = Segment::load(&d, 1);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(seg.unwrap().live_docs, 0);
+    }
+
+    /// Smart case: a regex escape like `\u00e9` stands for a lowercase
+    /// non-ASCII letter, so the search folds case through the index too.
+    #[test]
+    fn non_ascii_regex_escape_folds_through_index() {
+        let d = std::env::temp_dir().join(format!("fsearch-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let p = d.join("a.txt");
+        let text = "AB\u{c9}\n";
+        std::fs::write(&p, text).unwrap();
+        let mut docs = Docs::default();
+        docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let found = |pat: &str| {
+            let mut g = Grep::new(pat, GrepMode::Regex).unwrap();
+            g.budget = None;
+            !c.search(&g, &Query::parse("", "/h").unwrap()).files.is_empty()
+        };
+        let hit = (found("ab\u{e9}"), found(r"ab\u00e9"), found(r"ab[\u00e0-\u00ef]"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(hit, (true, true, true));
+    }
+
+    /// An empty match never lands inside a multi-byte character.
+    #[test]
+    fn empty_match_steps_whole_chars() {
+        let g = Grep::new("a*", GrepMode::Regex).unwrap();
+        let fm = matches_in(&g, b"/f", "\u{e9}\u{20ac}".as_bytes(), false).unwrap();
+        for &(a, b) in &fm.hits[0].ranges {
+            assert!("\u{e9}\u{20ac}".is_char_boundary(a) && "\u{e9}\u{20ac}".is_char_boundary(b), "bad range ({a}, {b})");
+        }
+    }
+
+    /// Lines cut at 400 bytes, matched or context, never split a character.
+    #[test]
+    fn long_lines_cut_on_char_boundary() {
+        for (prefix, ch) in [(399, "\u{e9}"), (398, "\u{20ac}"), (399, "\u{20ac}"), (397, "\u{1f980}"), (399, "\u{1f980}")] {
+            let long = format!("{}{ch}tail", "a".repeat(prefix));
+            let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", long.as_bytes(), false).unwrap();
+            assert_eq!(hit.lines[0].1.len(), prefix, "{ch:?} after {prefix}");
+            let mut g = Grep::new("needle", GrepMode::Literal).unwrap();
+            (g.before, g.after) = (1, 1);
+            let ctx = matches_in(&g, b"/f", format!("{long}\nneedle\n{long}").as_bytes(), false).unwrap();
+            assert_eq!((ctx.hits[0].before[0].len(), ctx.hits[0].after[0].len()), (prefix, prefix), "{ch:?} after {prefix}");
+        }
+        let fits = format!("{}\u{20ac}tail", "a".repeat(397));
+        let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", fits.as_bytes(), false).unwrap();
+        assert_eq!(hit.lines[0].1.len(), 400);
     }
 }
