@@ -64,7 +64,8 @@ const PRUNE_MIN: usize = 1024;
 /// `p` as an absolute normalized path: `~` and bare names are home-relative.
 pub(crate) fn expand(p: &[u8], home: &[u8]) -> Vec<u8> {
     let p = match p.strip_prefix(b"~") {
-        Some(rest) => [home, rest].concat(),
+        // Joined, so `HOME=/` or `HOME=/Users/me/` gives no `//`.
+        Some(rest) => crate::live::join(&crate::live::normalize(home), rest.strip_prefix(b"/").unwrap_or(rest)),
         None if p.starts_with(b"/") => p.to_vec(),
         None => crate::live::join(home, p),
     };
@@ -766,5 +767,16 @@ mod tests {
         d.retain(|x| *x != p);
         drop(d);
         assert_eq!(n, 1);
+    }
+
+    /// `~/` folders are found with `HOME=/` or a trailing slash on `HOME`.
+    #[test]
+    fn expand_root_or_slashed_home() {
+        assert_eq!(expand(b"~/.cache", b"/"), b"/.cache");
+        assert_eq!(expand(b"~", b"/"), b"/");
+        assert_eq!(expand(b"~/.cache", b"/Users/me/"), b"/Users/me/.cache");
+        assert_eq!(expand(b"~/.cache", b"/Users/me"), b"/Users/me/.cache");
+        assert_eq!(expand(b"~", b"/Users/me"), b"/Users/me");
+        assert_eq!(LazyDirs::build(b"/", false).unit(b"/.cache/foo/bar"), Some(b"/.cache/foo".len()));
     }
 }
