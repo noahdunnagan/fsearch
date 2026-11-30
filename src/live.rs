@@ -177,18 +177,18 @@ impl Live {
     }
 
     fn drop_over_subtree(&mut self, path: &[u8]) {
-        self.priors.remove(path);
         if let Some(o) = self.over.remove(path) {
             self.flat.clear(o);
         }
         let (lo, hi) = subtree_bounds(path);
-        let keys: Vec<Vec<u8>> = self.over.range(lo..hi).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<Vec<u8>> = self.over.range::<Vec<u8>, _>(&lo..&hi).map(|(k, _)| k.clone()).collect();
         for k in keys {
-            self.priors.remove(&k);
             if let Some(o) = self.over.remove(&k) {
                 self.flat.clear(o);
             }
         }
+        // Priors are keyed by folder, and a folder need not be in `over`.
+        self.priors.retain(|k, _| k.as_slice() != path && !(lo.as_slice()..hi.as_slice()).contains(&k.as_slice()));
     }
 
     /// Alive base entry for a path, if the base has one.
@@ -371,7 +371,9 @@ impl Live {
                         self.kill_subtree(c as u32);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime) {
+                    } else if now.kind & 3 != KIND_DIR
+                        && (was_kind != now.kind || self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime)
+                    {
                         self.kill(c as u32);
                         self.put(child, now);
                     }
@@ -571,12 +573,16 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let kind = match st.st_mode & libc::S_IFMT {
+    let mut kind = match st.st_mode & libc::S_IFMT {
         libc::S_IFREG => walk::KIND_FILE,
         libc::S_IFDIR => KIND_DIR,
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     };
+    // As a listing reports it.
+    if st.st_flags & libc::UF_HIDDEN != 0 {
+        kind |= walk::FLAG_HIDDEN;
+    }
     Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
 }
 
@@ -813,5 +819,45 @@ mod tests {
         assert!(live.base_alive(&locked_bytes).is_some(), "unreadable dir was wiped");
         assert!(live.base_alive(&join(&locked_bytes, b"keep.txt")).is_some(), "child of unreadable dir was wiped");
         assert!(live.trees.is_empty(), "unreadable dir emitted tree resync");
+    }
+
+    /// A file's hidden flag is read by `lstat`, and a change to it alone is applied.
+    #[test]
+    fn hidden_flag_kept_and_applied() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let a = join(&root, b"a.txt");
+        let mut live = Live::new(base_for(&root));
+        let c = std::ffi::CString::new(a.as_slice()).unwrap();
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_HIDDEN) }, 0);
+        let st = lstat(&a).unwrap();
+        live.apply_dir(&root, false);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_ne!(st.kind & walk::FLAG_HIDDEN, 0, "lstat dropped the hidden flag");
+        assert!(live.over.get(&a).is_some_and(|o| o.kind & walk::FLAG_HIDDEN != 0), "hidden flag change not applied");
+    }
+
+    /// Removing a folder frees the ranking priors of the folders in it, and only those.
+    #[test]
+    fn priors_pruned_with_their_folder() {
+        let d = std::env::temp_dir().join(format!("fsearch-live-priors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub/nested")).unwrap();
+        std::fs::create_dir_all(d.join("sub2")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut live = Live::new(base_for(&root));
+        let _ = std::fs::remove_dir_all(&d);
+        for p in [&b"sub/c.txt"[..], b"sub/nested/b.txt", b"sub2/x.txt"] {
+            live.put(join(&root, p), OEnt::new(b"f", walk::KIND_FILE, 1, 1));
+        }
+        live.remove_path(&join(&root, b"sub"));
+        let mut left: Vec<String> = live.priors.keys().map(|k| String::from_utf8_lossy(&k[root.len()..]).into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["/sub2"]);
     }
 }
