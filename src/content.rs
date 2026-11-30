@@ -3296,7 +3296,23 @@ struct Probes {
 /// Does the pattern hold a non-ASCII letter with another case (é, É)? A
 /// case-insensitive match may then hold other bytes for it.
 fn cased(pattern: &str) -> bool {
-    pattern.chars().any(|c| !c.is_ascii() && !c.to_lowercase().eq(c.to_uppercase()))
+    pattern.chars().any(is_cased)
+}
+
+fn is_cased(c: char) -> bool {
+    !c.is_ascii() && !c.to_lowercase().eq(c.to_uppercase())
+}
+
+/// `cased` for a parsed regex, so escapes like `\u00e9` count too.
+fn hir_cased(h: &Hir) -> bool {
+    match h.kind() {
+        HirKind::Empty | HirKind::Look(_) | HirKind::Class(Class::Bytes(_)) => false,
+        HirKind::Literal(l) => String::from_utf8_lossy(&l.0).chars().any(is_cased),
+        HirKind::Class(Class::Unicode(u)) => u.ranges().iter().any(|r| (r.start().max('\u{80}')..=r.end()).any(is_cased)),
+        HirKind::Capture(c) => hir_cased(&c.sub),
+        HirKind::Repetition(r) => hir_cased(&r.sub),
+        HirKind::Concat(hs) | HirKind::Alternation(hs) => hs.iter().any(hir_cased),
+    }
 }
 
 /// How a pattern's letter case matters.
@@ -3469,19 +3485,22 @@ impl Grep {
     }
 
     fn plan(&self) -> TQ {
-        let q = match self.mode {
+        let (q, folds_non_ascii) = match self.mode {
             // Exactly the docs that define it (plus rare hash collisions,
             // which reading the file weeds out).
             // An insensitive symbol search folds through the trigram index. Smart case stays on the exact name.
             GrepMode::Symbol if plain_identifier(self.pattern.as_bytes()) && !self.case_insensitive => {
                 return TQ::Tri(symbol_key(self.pattern.as_bytes()));
             }
-            GrepMode::Literal | GrepMode::Symbol => literal_plan(self.pattern.as_bytes()),
-            GrepMode::Regex => regex_syntax::Parser::new().parse(&self.pattern).map_or(TQ::All, |h| regex_plan(&h)),
+            GrepMode::Literal | GrepMode::Symbol => (literal_plan(self.pattern.as_bytes()), cased(&self.pattern)),
+            GrepMode::Regex => match regex_syntax::Parser::new().parse(&self.pattern) {
+                Ok(h) => (regex_plan(&h), hir_cased(&h)),
+                Err(_) => (TQ::All, false),
+            },
         };
         // The index folds ASCII only: a non-ASCII letter's other case is
         // other bytes.
-        if self.case_insensitive && cased(&self.pattern) { ascii_only(q) } else { q }
+        if self.case_insensitive && folds_non_ascii { ascii_only(q) } else { q }
     }
 }
 
@@ -4966,5 +4985,31 @@ mod tests {
         let seg = Segment::load(&d, 1);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(seg.unwrap().live_docs, 0);
+    }
+
+    /// Smart case: a regex escape like `\u00e9` stands for a lowercase
+    /// non-ASCII letter, so the search folds case through the index too.
+    #[test]
+    fn non_ascii_regex_escape_folds_through_index() {
+        let d = std::env::temp_dir().join(format!("fsearch-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let p = d.join("a.txt");
+        let text = "AB\u{c9}\n";
+        std::fs::write(&p, text).unwrap();
+        let mut docs = Docs::default();
+        docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+        let mut c = Content::open(d.join("idx"));
+        let id = c.alloc_id();
+        c.push(build_segment(&c.dir, id, &docs, 0..docs.len()).unwrap());
+        let found = |pat: &str| {
+            let mut g = Grep::new(pat, GrepMode::Regex).unwrap();
+            g.budget = None;
+            !c.search(&g, &Query::parse("", "/h").unwrap()).files.is_empty()
+        };
+        let hit = (found("ab\u{e9}"), found(r"ab\u00e9"), found(r"ab[\u00e0-\u00ef]"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(hit, (true, true, true));
     }
 }
