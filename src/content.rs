@@ -3815,7 +3815,7 @@ fn lines_at(g: &Grep, buf: &[u8], found: impl Iterator<Item = (usize, usize)>) -
             counted = start;
             ls = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
             le = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |p| start + p);
-            raw = &buf[ls..le.min(ls + 400)];
+            raw = cap_line(&buf[ls..le]);
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             lines.push((line_no, text.trim_end().to_string()));
@@ -3849,7 +3849,8 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
             let m = re.find_at(buf, at.min(buf.len())).filter(|_| at <= buf.len())?;
             // (As find_iter: no empty match where the last one ended.)
             if m.is_empty() && last == Some(m.end()) {
-                at += 1;
+                // Step a whole character, not into the middle of one.
+                at += 1 + buf.get(at + 1..).unwrap_or(&[]).iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
                 continue;
             }
             if memchr::memchr(b'\n', m.as_bytes()).is_none() {
@@ -3871,7 +3872,19 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
 
 /// A line as shown: its first 400 bytes, trailing space trimmed.
 fn shown(line: &[u8]) -> String {
-    String::from_utf8_lossy(&line[..line.len().min(400)]).trim_end().to_string()
+    String::from_utf8_lossy(cap_line(line)).trim_end().to_string()
+}
+
+/// The first 400 bytes of a line, cut before a character that would not fit.
+fn cap_line(line: &[u8]) -> &[u8] {
+    if line.len() <= 400 {
+        return line;
+    }
+    let mut cut = 400;
+    while cut > 397 && line[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    &line[..cut]
 }
 
 /// Up to `n` lines before the line starting at `ls`, in order.
@@ -5011,5 +5024,32 @@ mod tests {
         let hit = (found("ab\u{e9}"), found(r"ab\u00e9"), found(r"ab[\u00e0-\u00ef]"));
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(hit, (true, true, true));
+    }
+
+    /// An empty match never lands inside a multi-byte character.
+    #[test]
+    fn empty_match_steps_whole_chars() {
+        let g = Grep::new("a*", GrepMode::Regex).unwrap();
+        let fm = matches_in(&g, b"/f", "\u{e9}\u{20ac}".as_bytes(), false).unwrap();
+        for &(a, b) in &fm.hits[0].ranges {
+            assert!("\u{e9}\u{20ac}".is_char_boundary(a) && "\u{e9}\u{20ac}".is_char_boundary(b), "bad range ({a}, {b})");
+        }
+    }
+
+    /// Lines cut at 400 bytes, matched or context, never split a character.
+    #[test]
+    fn long_lines_cut_on_char_boundary() {
+        for (prefix, ch) in [(399, "\u{e9}"), (398, "\u{20ac}"), (399, "\u{20ac}"), (397, "\u{1f980}"), (399, "\u{1f980}")] {
+            let long = format!("{}{ch}tail", "a".repeat(prefix));
+            let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", long.as_bytes(), false).unwrap();
+            assert_eq!(hit.lines[0].1.len(), prefix, "{ch:?} after {prefix}");
+            let mut g = Grep::new("needle", GrepMode::Literal).unwrap();
+            (g.before, g.after) = (1, 1);
+            let ctx = matches_in(&g, b"/f", format!("{long}\nneedle\n{long}").as_bytes(), false).unwrap();
+            assert_eq!((ctx.hits[0].before[0].len(), ctx.hits[0].after[0].len()), (prefix, prefix), "{ch:?} after {prefix}");
+        }
+        let fits = format!("{}\u{20ac}tail", "a".repeat(397));
+        let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", fits.as_bytes(), false).unwrap();
+        assert_eq!(hit.lines[0].1.len(), 400);
     }
 }
