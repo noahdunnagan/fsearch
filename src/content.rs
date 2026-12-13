@@ -1595,10 +1595,13 @@ impl<'a> Scope<'a> {
         let p = if dir == self.home {
             Some(self.enter(dir, Place { rules: None, repo: false }))
         } else {
-            let cut = dir.iter().rposition(|&b| b == b'/').filter(|&c| dir.starts_with(self.home) && c >= self.home.len())?;
-            let up = self.place(&dir[..cut])?;
+            let rel = dir.strip_prefix(self.home)?;
+            let rel = if self.home == b"/" { rel } else { rel.strip_prefix(b"/")? };
+            let cut = dir.iter().rposition(|&b| b == b'/')?;
+            // The parent of "/Users" is "/", not an empty path.
+            let up = self.place(&dir[..cut.max(self.home.len())])?;
             let name = &dir[cut + 1..];
-            let skip = if up.repo { name == b".git" } else { skipped(&dir[self.home.len() + 1..], name, |m| (self.look)(&join(dir, m)).is_some()) };
+            let skip = if up.repo { name == b".git" } else { skipped(rel, name, |m| (self.look)(&join(dir, m)).is_some()) };
             let skip = skip || self.skips.iter().any(|s| s == dir) || self.linked_worktree(dir);
             (!skip && !ignored(&up.rules, self.global.as_deref(), dir, true)).then(|| self.enter(dir, up))
         };
@@ -1624,8 +1627,8 @@ impl<'a> Scope<'a> {
 
     /// Should the file at `path` be indexed?
     fn file(&mut self, path: &[u8], size: u64) -> bool {
-        let cut = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let (dir, name) = (&path[..cut], &path[cut + 1..]);
+        let Some(cut) = path.iter().rposition(|&b| b == b'/') else { return false };
+        let (dir, name) = (&path[..cut.max(1)], &path[cut + 1..]);
         let place = match &self.last {
             Some((d, p)) if d == dir => p.clone(),
             _ => {
@@ -5051,5 +5054,25 @@ mod tests {
         let fits = format!("{}\u{20ac}tail", "a".repeat(397));
         let hit = matches_in(&Grep::new("a", GrepMode::Literal).unwrap(), b"/f", fits.as_bytes(), false).unwrap();
         assert_eq!(hit.lines[0].1.len(), 400);
+    }
+
+    #[test]
+    fn root_home_indexes_direct_and_nested_files() {
+        let dir = |off, len, child| RawEnt { name_off: off, name_len: len, kind: KIND_DIR, size: 0, mtime: 0, child };
+        let file = |off, len| RawEnt { name_off: off, name_len: len, kind: KIND_FILE, size: 5, mtime: 1, child: crate::walk::NONE };
+        let ls = vec![
+            Listing { id: 0, names: b"Usersroot.txt".to_vec(), ents: vec![dir(0, 5, 1), file(5, 8)] },
+            Listing { id: 1, names: b"me".to_vec(), ents: vec![dir(0, 2, 2)] },
+            Listing { id: 2, names: b"a.txt".to_vec(), ents: vec![file(0, 5)] },
+        ];
+        let live = Live::new(crate::index::Index::build(ls, 0, 0, b"/"));
+        assert_eq!(wanted(&live, b"/Users/me", b"/Users/me", true).len(), 1);
+        let direct = wanted(&live, b"/", b"/", false);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct.path(0), b"/root.txt");
+        assert_eq!(wanted(&live, b"/", b"/", true).len(), 2);
+        let mut scope = Scope::new(b"/", &|_| None);
+        assert!(!scope.file(b"relative.txt", 5));
+        assert!(!scope.file(b"/go/pkg/omit.txt", 5));
     }
 }
