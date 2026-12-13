@@ -1448,7 +1448,7 @@ fn in_index(live: &Live, path: &[u8]) -> Option<(u8, u64, u32)> {
         return Some((o.kind, o.size, o.mtime));
     }
     let i = live.base.lookup(path).filter(|&e| !live.is_dead(e))? as usize;
-    Some((live.base.kind(i), live.base.size_of(i), live.base.mtime(i)))
+    Some((live.kind(i), live.base.size_of(i), live.base.mtime(i)))
 }
 
 /// The user's own folders never to grep inside (their names stay findable,
