@@ -590,13 +590,10 @@ impl Shared {
     /// (replaying FSEvents from it) and content segment changes.
     fn follow(&self) {
         let path = self.dir.join("index.bin");
-        let saved = Index::saved_event_id(&path);
-        let ours = self.live.read().unwrap().as_ref().map_or(0, |l| l.base.event_id);
-        // Any non-zero event id differing from ours (higher, or lower after a
-        // journal rebase) means the owner wrote a newer snapshot.
-        if saved.is_some_and(|id| id != 0 && id != ours)
-            && let Some(base) = Index::load(&path)
-        {
+        // A restoration can keep the event id unchanged, and a rebase can
+        // lower it. Only restart replay when the file itself was replaced.
+        let ours = self.live.read().unwrap().as_ref().and_then(|l| l.base.file_id);
+        if let Some(base) = Index::load_if_changed(&path, ours) {
             log(format!("following the owner's save: {} entries, replaying since {}", base.n, base.event_id));
             if let Some(z) = walk::LAZY.get() {
                 z.seed(&base);
@@ -2113,5 +2110,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(id, saved_id, "upgraded without loading the owner's last save");
         assert!(found, "the owner's last save is missing after the upgrade");
+    }
+
+    /// Restoring previously inaccessible files can produce a new snapshot
+    /// without advancing the journal. The next compaction must retain it.
+    #[test]
+    fn takeover_keeps_a_replacement_with_the_same_event_id() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-same-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("index.bin");
+        let id = fsevents::current_id().max(1);
+        Index::build(above(&d), id, 0, b"/h").save(&path).unwrap();
+        let (s, _rx) = owner(&d, Index::load(&path).unwrap());
+        s.owner.store(false, Ordering::Relaxed);
+        let _crx = s.content_rx.lock().unwrap().take();
+        std::fs::write(d.join(SKIPPED), b"").unwrap();
+
+        // Polling the same file should leave the stream and overlay alone.
+        s.follow();
+        assert_eq!(s.streams.load(Ordering::Relaxed), 0);
+        let file = d.join("restored.txt");
+        std::fs::write(&file, b"").unwrap();
+        let mut ls = above(&d);
+        let last = ls.last_mut().unwrap();
+        last.names = b"restored.txt".to_vec();
+        last.ents.push(RawEnt { name_off: 0, name_len: last.names.len() as u16, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        Index::build(ls, id, 0, b"/h").save(&path).unwrap();
+        assert!(try_upgrade(&s));
+        compact(&s);
+        let saved = Index::load(&path).unwrap();
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(saved.lookup(file.as_os_str().as_bytes()).is_some(), "compaction lost the restored file");
     }
 }
