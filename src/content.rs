@@ -1546,8 +1546,12 @@ fn globs_entry(path: &[u8], entry: Option<(u8, u64, u32)>) -> Option<Arc<Globs>>
 impl<'a> Scope<'a> {
     fn new(home: &'a [u8], look: Look<'a>) -> Scope<'a> {
         let mut s = Scope { home, look, global: None, skips: skip_list(home), dirs: HashMap::new(), last: None };
-        let ef = excludes_file(home);
-        s.global = globs_entry(&ef, on_disk(&ef));
+        // Git follows the user's global excludes file, unlike a .gitignore
+        // symlink in the working tree. Cache the target by its own metadata.
+        if let Ok(path) = std::fs::canonicalize(OsStr::from_bytes(&excludes_file(home))) {
+            let ef = path.as_os_str().as_bytes();
+            s.global = globs_entry(ef, on_disk(ef));
+        }
         s
     }
 
@@ -5096,5 +5100,24 @@ mod tests {
         let alt = parse(b"foo{,.bak}\n");
         assert_eq!(alt.decide(b"foo", false), Some(true));
         assert_eq!(alt.decide(b"foo.bak", false), Some(true));
+    }
+
+    #[test]
+    fn only_global_excludes_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-excludes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = home.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(root.join("excludes.txt"), b"skip.txt\n").unwrap();
+        symlink("../excludes.txt", home.join("global")).unwrap();
+        std::fs::write(home.join(".gitconfig"), b"[core]\n\texcludesFile = ~/global\n").unwrap();
+        std::fs::write(root.join("local.txt"), b"keep.txt\n").unwrap();
+        symlink(root.join("local.txt"), repo.join(".gitignore")).unwrap();
+        let included = |name: &str| eligible(repo.join(name).as_os_str().as_bytes(), 6, home.as_os_str().as_bytes());
+        assert!(!included("skip.txt"));
+        assert!(included("keep.txt"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
