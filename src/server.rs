@@ -24,7 +24,13 @@ pub fn socket_path(dir: &Path) -> PathBuf {
 fn take_socket_lock(dir: &Path, as_agent: bool) -> Option<std::fs::File> {
     // Opened without truncating: a loser must not wipe the owner's pid.
     let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("socket.lock")).ok()?;
-    (try_lock(&lock) || (as_agent && stop(dir).is_ok() && try_lock(&lock))).then_some(lock)
+    if as_agent {
+        // Keep the acquired lock through handoff, without a gap for another client.
+        stop_and_lock(dir, &lock, Duration::from_secs(30)).ok()?;
+    } else if !try_lock(&lock) {
+        return None;
+    }
+    Some(lock)
 }
 
 pub fn serve(dir: PathBuf, home: String) {
@@ -86,12 +92,16 @@ pub fn stop(dir: &Path) -> Result<(), String> {
 }
 
 fn stop_within(dir: &Path, timeout: Duration) -> Result<(), String> {
+    let Ok(lock) = std::fs::File::open(dir.join("socket.lock")) else { return Ok(()) };
+    stop_and_lock(dir, &lock, timeout)
+}
+
+fn stop_and_lock(dir: &Path, lock: &std::fs::File, timeout: Duration) -> Result<(), String> {
     let path = dir.join("socket.lock");
-    let Ok(lock) = std::fs::File::open(&path) else { return Ok(()) };
     let me = std::process::id() as i32;
     let (mut killed, mut named) = (None, None);
     for _ in 0..timeout.as_millis().div_ceil(100) {
-        if try_lock(&lock) {
+        if try_lock(lock) {
             return Ok(());
         }
         // Read every pass: a client may have started a new daemon once the
@@ -99,7 +109,7 @@ fn stop_within(dir: &Path, timeout: Duration) -> Result<(), String> {
         // crashed one's, reused) is never signalled.
         let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()).filter(|&p| p > 1);
         named = pid.or(named);
-        if let Some(p) = pid.filter(|&p| p != me && killed != Some(p) && is_daemon(p)) {
+        if let Some(p) = pid.filter(|&p| p != me && killed != Some(p) && is_daemon(p) && socket_pid(dir) == Some(p)) {
             unsafe { libc::kill(p, libc::SIGTERM) };
             killed = Some(p);
         }
@@ -107,17 +117,30 @@ fn stop_within(dir: &Path, timeout: Duration) -> Result<(), String> {
     }
     Err(match (killed, named) {
         (Some(pid), _) => format!("daemon {pid} did not exit"),
-        (None, Some(p)) => format!("socket.lock names pid {p}, not an fsearch daemon; stop the daemon holding the lock by hand"),
+        (None, Some(p)) => {
+            format!("socket.lock names pid {p}, not an fsearch daemon verified on this socket; stop the daemon holding the lock by hand")
+        }
         (None, None) => "a daemon is running but did not record its pid; stop it by hand".into(),
     })
 }
 
-/// Whether `pid` is a daemon: an fsearch binary (or its test harness) run
-/// as `serve`.
+/// A recorded pid may be stale, even pointing at a different fsearch.
+/// Ask the kernel who is listening here. A daemon still starting up
+/// will be checked again on the next pass.
+fn socket_pid(dir: &Path) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let stream = UnixStream::connect(socket_path(dir)).ok()?;
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) };
+    (rc == 0 && len as usize == size_of::<libc::pid_t>()).then_some(pid)
+}
+
+/// Whether `pid` is an fsearch binary run as `serve`.
 fn is_daemon(pid: i32) -> bool {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    let exe = n > 0 && Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize])).file_name().is_some_and(|f| f.as_bytes().starts_with(b"fsearch"));
+    let exe = n > 0 && Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize])).file_name().is_some_and(|f| f == "fsearch");
     exe && args(pid).get(1).is_some_and(|a| a == b"serve")
 }
 
@@ -1009,32 +1032,36 @@ mod tests {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command, Stdio};
 
-    /// A folder for one test's lock file, next to the test binary (in the
-    /// target dir, never the real data dir).
+    // Keep the path short enough for a Unix socket even in a long checkout.
     fn test_dir(name: &str) -> PathBuf {
-        let exe = std::env::current_exe().unwrap();
-        let d = exe.parent().unwrap().join(format!("server-test-{}-{name}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("fs-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
-    /// What `fake` runs: idle until signalled.
+    /// What `fake` runs: hold the socket, if any, until signalled.
     #[test]
     #[ignore]
     fn idle() {
         if std::env::var_os("FSEARCH_TEST_IDLE").is_some() {
+            let _listener = std::env::var_os("FSEARCH_TEST_SOCKET").map(|sock| UnixListener::bind(sock).unwrap());
             std::thread::sleep(Duration::from_secs(60));
         }
     }
 
-    /// This test binary (named fsearch-…), idling; as `<exe> serve …` when
-    /// `serve`, like a daemon. It shares `lock` (and its flock) if given.
-    fn fake(serve: bool, lock: Option<&std::fs::File>) -> Child {
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
+    /// Run this harness with the supplied executable name, sharing the
+    /// parent's lock and listening in its directory for the daemon tests.
+    fn fake(bin: &Path, serve: bool, lock: Option<&std::fs::File>) -> Child {
+        if !bin.exists() {
+            std::fs::copy(std::env::current_exe().unwrap(), bin).unwrap();
+        }
+        let mut cmd = Command::new(bin);
         if serve {
-            // An extra test filter that matches nothing.
             cmd.arg("serve");
+            if lock.is_some() {
+                cmd.env("FSEARCH_TEST_SOCKET", socket_path(bin.parent().unwrap()));
+            }
         }
         cmd.args(["--exact", "server::tests::idle", "--ignored"]).env("FSEARCH_TEST_IDLE", "1").stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(fd) = lock.map(AsRawFd::as_raw_fd) {
@@ -1060,13 +1087,13 @@ mod tests {
         assert_eq!(args(me), ours);
         assert_eq!(is_daemon(me), ours.get(1).is_some_and(|a| a == b"serve"));
 
-        let (mut d, mut client) = (fake(true, None), fake(false, None));
-        // Not fsearch, though `serve` is its first argument.
         let dir = test_dir("is-daemon");
-        std::fs::write(dir.join("serve"), "sleep 60\nexit 0\n").unwrap();
-        let mut sh = Command::new("/bin/sh").arg("serve").current_dir(&dir).spawn().unwrap();
-        let got = (is_daemon(d.id() as i32), is_daemon(client.id() as i32), is_daemon(sh.id() as i32));
-        for c in [&mut d, &mut client, &mut sh] {
+        let bin = dir.join("fsearch");
+        let mut d = fake(&bin, true, None);
+        let mut client = fake(&bin, false, None);
+        let mut other = fake(&dir.join("fsearch-helper"), true, None);
+        let got = (is_daemon(d.id() as i32), is_daemon(client.id() as i32), is_daemon(other.id() as i32));
+        for c in [&mut d, &mut client, &mut other] {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -1080,13 +1107,16 @@ mod tests {
     fn stop_signals_a_daemon_started_after_the_first() {
         let dir = test_dir("restarted");
         let lock = locked(&dir);
-        // Both share the locked file: it stays locked until both are gone.
-        let (mut a, mut b) = (fake(true, Some(&lock)), fake(true, Some(&lock)));
-        drop(lock);
+        // Keep the lock held across the handoff to the second listener.
+        let bin = dir.join("fsearch");
+        let mut a = fake(&bin, true, Some(&lock));
         std::fs::write(dir.join("socket.lock"), a.id().to_string()).unwrap();
         let d = dir.clone();
         let stopping = std::thread::spawn(move || stop_within(&d, Duration::from_secs(20)));
         assert_eq!(a.wait().unwrap().signal(), Some(libc::SIGTERM));
+        std::fs::remove_file(socket_path(&dir)).unwrap();
+        let mut b = fake(&bin, true, Some(&lock));
+        drop(lock);
         std::fs::write(dir.join("socket.lock"), b.id().to_string()).unwrap();
         let r = stopping.join().unwrap();
         let _ = b.kill();
@@ -1101,15 +1131,8 @@ mod tests {
     fn stop_finds_a_daemon_whose_binary_was_replaced() {
         let dir = test_dir("replaced");
         let bin = dir.join("fsearch");
-        std::fs::copy(std::env::current_exe().unwrap(), &bin).unwrap();
         let lock = locked(&dir);
-        let fd = lock.as_raw_fd();
-        let mut cmd = Command::new(&bin);
-        cmd.args(["serve", "--exact", "server::tests::idle", "--ignored"]).env("FSEARCH_TEST_IDLE", "1").stdout(Stdio::null()).stderr(Stdio::null());
-        unsafe {
-            cmd.pre_exec(move || if libc::fcntl(fd, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
-        }
-        let mut d = cmd.spawn().unwrap();
+        let mut d = fake(&bin, true, Some(&lock));
         drop(lock);
         std::fs::write(dir.join("socket.lock"), d.id().to_string()).unwrap();
         let new = dir.join("fsearch.new");
@@ -1129,7 +1152,7 @@ mod tests {
     fn stop_never_signals_a_non_daemon() {
         let dir = test_dir("non-daemon");
         let lock = locked(&dir);
-        let mut client = fake(false, Some(&lock));
+        let mut client = fake(&dir.join("fsearch"), false, Some(&lock));
         drop(lock);
         std::fs::write(dir.join("socket.lock"), client.id().to_string()).unwrap();
         let r = stop_within(&dir, Duration::from_millis(300));
@@ -1147,7 +1170,7 @@ mod tests {
     fn the_agents_daemon_takes_over_from_a_stray() {
         let dir = test_dir("agent");
         let lock = locked(&dir);
-        let mut stray = fake(true, Some(&lock));
+        let mut stray = fake(&dir.join("fsearch"), true, Some(&lock));
         drop(lock);
         std::fs::write(dir.join("socket.lock"), stray.id().to_string()).unwrap();
         assert!(take_socket_lock(&dir, false).is_none());
@@ -1165,5 +1188,22 @@ mod tests {
         let n = |a: &str, b: &str| nearness(a.as_bytes(), b.as_bytes());
         assert_eq!((n("/p/src/a.rs", "/p/src/b.rs"), n("/p/src/a.rs", "/p/src/a.rs")), (12, -20));
         assert_eq!((n("/p/src/a.rs", "/p/src/ui/c.rs"), n("/p/src/a.rs", "/p/docs/x.md"), n("/p/a/b/c/d.rs", "/q/e.rs")), (9, 6, 0));
+    }
+
+    /// Even a real fsearch serve process can belong to a different instance.
+    #[test]
+    fn stop_checks_the_peer_of_this_socket() {
+        let dir = test_dir("wrong-peer");
+        let _lock = locked(&dir);
+        let _listener = UnixListener::bind(socket_path(&dir)).unwrap();
+        let mut other = fake(&dir.join("fsearch"), true, None);
+        std::fs::write(dir.join("socket.lock"), other.id().to_string()).unwrap();
+        let result = stop_within(&dir, Duration::from_millis(300));
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err());
+        assert!(alive, "signalled the daemon of a different socket");
     }
 }
