@@ -536,9 +536,12 @@ impl Git {
             if !self.trusted(&r.root) {
                 return Some(Snap { untrusted: true, ..Snap::default() });
             }
-            let cached = self.run(&r.root, &["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv"], &[])?;
+            // Intent-to-add changes only the index. Include it in both sets so
+            // resetting an intent also refreshes its (unstaged) ADDED status.
+            let args = ["diff", "--cached", "--ita-visible-in-index", "--name-only", "-z", "--no-ext-diff", "--no-textconv"];
+            let cached = self.run(&r.root, &args, &[])?;
             let now: HashSet<&[u8]> = cached.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
-            let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & STAGED != 0).map(|(p, _)| &p[..]).collect();
+            let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & (STAGED | ADDED) != 0).map(|(p, _)| &p[..]).collect();
             specs.extend(now.union(&was).map(|p| [b":(literal)", *p].concat()));
             let h = self.head(&r.root);
             if h != s.head {
@@ -903,5 +906,31 @@ mod tests {
         std::fs::remove_file(root3.join("temp.txt")).unwrap();
         let snap3 = g.update(&r3, &old3, HashMap::from([(Vec::new(), false)]), false).unwrap();
         assert_eq!(snap3.files.get(b"temp.txt".as_slice()), None);
+    }
+
+    #[test]
+    fn metadata_only_update_tracks_intent_to_add_and_reset() {
+        let tmp = TempDir::new("intent-to-add");
+        let root = &tmp.0;
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("init.txt"), b"init").unwrap();
+        run_git(root, &["add", "init.txt"]);
+        run_git(root, &["commit", "-m", "init"]);
+        std::fs::write(root.join("scratch.txt"), b"u").unwrap();
+
+        let g = Git::new("/nonexistent");
+        let r = g.add(root.as_os_str().as_bytes());
+        let old = g.read_all(&r).unwrap();
+        assert_eq!(old.status(b"init.txt"), 0);
+        assert_eq!(old.status(b"scratch.txt"), UNTRACKED);
+
+        run_git(root, &["add", "-N", "scratch.txt"]);
+        let inc = g.update(&r, &old, HashMap::new(), true).unwrap();
+        assert_eq!(inc.status(b"scratch.txt"), ADDED);
+        run_git(root, &["restore", "--staged", "scratch.txt"]);
+        let reset = g.update(&r, &inc, HashMap::new(), true).unwrap();
+        assert_eq!(reset.status(b"scratch.txt"), UNTRACKED);
     }
 }
