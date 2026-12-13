@@ -2197,6 +2197,11 @@ impl Searcher<'_> {
         if t.mode != Mode::Fuzzy || q.kind.is_some() || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX) || q.path_re.is_some() || q.limit == 0 {
             return None;
         }
+        // NameInfo and the start bitmap skip a leading dot. Their score
+        // bound can miss the placement bonus when the query includes it.
+        if t.text.starts_with(b".") {
+            return None;
+        }
         // Typing on from a table (the last query was narrow): narrowing it
         // is cheaper.
         let scope = (q.scope.is_some() && hi - lo <= self.live.base.u / 4).then_some((lo, hi));
@@ -4299,5 +4304,20 @@ mod tests {
 
         assert!(typo_score(b".zshrc", None, false, b".zsrhc").is_some());
         assert!(typo_score(b".zshrc", None, false, b"zsrhc").is_some());
+    }
+
+    #[test]
+    fn broad_dotfile_query_ranks_the_exact_match_first() {
+        let mut l = Listing::default();
+        let now = now_secs();
+        for i in 0..=25_000 {
+            let name = if i == 0 { ".zshrc".to_string() } else { format!("{i}.zshrc") };
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind: KIND_FILE, size: 1, mtime: now, child: NONE });
+            l.names.extend_from_slice(name.as_bytes());
+        }
+        let live = Live::new(Index::build(vec![l], 0, 0, b"/h"));
+        let q = Query::parse(".zshrc limit:1", "/h").unwrap();
+        let hits = Searcher { live: &live }.search(&q);
+        assert_eq!(&*live.base.name(hits[0].idx as usize), b".zshrc");
     }
 }
