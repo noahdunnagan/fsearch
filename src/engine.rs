@@ -1521,21 +1521,21 @@ mod tests {
         std::fs::create_dir_all(d.join("open")).unwrap();
         std::fs::write(d.join("file"), b"x").unwrap();
         let path = |n: &str| d.join(n).as_os_str().as_bytes().to_vec();
-        let (open, gone, file) = (path("open"), path("gone"), path("file"));
-        walk::DENIED.lock().unwrap().extend([open.clone(), gone.clone(), file.clone()]);
+        let (open, gone, file, child) = (path("open"), path("gone"), path("file"), path("file/child"));
+        walk::DENIED.lock().unwrap().extend([open.clone(), gone.clone(), file.clone(), child.clone()]);
         note_skipped(&d);
         let saved = std::fs::read(d.join(SKIPPED)).unwrap();
         let lines: Vec<&[u8]> = saved.split(|&b| b == b'\n').collect();
         let kept = {
             let mut denied = walk::DENIED.lock().unwrap();
-            let kept = [&open, &gone, &file].map(|p| denied.contains(p));
+            let kept = [&open, &gone, &file, &child].map(|p| denied.contains(p));
             denied.retain(|p| !p.starts_with(d.as_os_str().as_bytes()));
             kept
         };
         let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(kept, [true, false, false]);
+        assert_eq!(kept, [true, false, false, false]);
         assert!(lines.contains(&open.as_slice()));
-        assert!(!lines.contains(&gone.as_slice()) && !lines.contains(&file.as_slice()));
+        assert!(!lines.contains(&gone.as_slice()) && !lines.contains(&file.as_slice()) && !lines.contains(&child.as_slice()));
     }
 
     /// `skipped` is replaced whole: a write that fails midway leaves the

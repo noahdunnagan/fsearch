@@ -168,8 +168,10 @@ pub static DENIED: Mutex<BTreeSet<Vec<u8>>> = Mutex::new(BTreeSet::new());
 /// lock released, then again under it, since a scan may have refused a
 /// recreated folder in between.
 pub fn prune_denied() {
+    use std::io::ErrorKind;
     let gone = |p: &[u8]| {
-        std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(p)).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |m| !m.is_dir())
+        std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(p))
+            .map_or_else(|e| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory), |m| !m.is_dir())
     };
     let listed: Vec<Vec<u8>> = DENIED.lock().unwrap().iter().cloned().collect();
     let gone_now: Vec<Vec<u8>> = listed.into_iter().filter(|p| gone(p)).collect();
