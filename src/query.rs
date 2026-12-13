@@ -1036,13 +1036,13 @@ fn normalized(s: &str, form: isize) -> Option<String> {
     }
 }
 
-/// Split on spaces, keeping "double quoted" runs together.
+/// Split on ASCII whitespace, keeping "double quoted" runs together.
 fn split_words(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
     for c in s.chars() {
         match c {
             '"' => quoted = !quoted,
-            ' ' if !quoted => {
+            c if !quoted && c.is_ascii_whitespace() => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                 }

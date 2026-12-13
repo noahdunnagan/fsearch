@@ -323,7 +323,7 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             if reranks {
                 rerank(cx, &mut found, x.boost, x.near.as_deref());
             }
-            let next = x.cut(&mut found, limit).or(cut.then_some(x.offset + found.len()));
+            let next = offset_next(&x, &mut found, limit, cut);
             Ok(Reply::Hits(found, t.elapsed().as_micros() as u64, next, x.annotate))
         }
         _ => Err(format!("unknown op {op}")),
@@ -483,7 +483,7 @@ impl Extras {
         let more = v.len() > want;
         v.truncate(want);
         v.drain(..self.offset.min(v.len()));
-        more.then_some(self.offset + v.len())
+        (more && !v.is_empty()).then_some(self.offset + v.len())
     }
 }
 
@@ -796,7 +796,9 @@ fn glob_dir(g: &str, base: &[u8]) -> Option<Vec<u8>> {
         }
         dir.extend_from_slice(p.as_bytes());
     }
-    if dir.is_empty() {
+    // Root doesn't narrow the query. A literal "/" scope would add
+    // another slash when testing absolute paths.
+    if dir.is_empty() || dir == b"/" {
         return None;
     }
     let real = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&dir)).map_or(dir, |p| p.as_os_str().as_bytes().to_vec());
@@ -1194,5 +1196,36 @@ mod tests {
         let dotted = glob_regex("./tests/", b"/p").unwrap();
         assert!(dotted.is_match(b"/p/tests/a.rs"));
         assert!(!dotted.is_match(b"/p/sub/tests/a.rs"));
+    }
+
+    #[test]
+    fn recursive_glob_from_root_matches_absolute_paths() {
+        let req = json!({"op":"grep","pattern":"foo","glob":"**/*.rs","cwd":"/"});
+        let (mut q, sels) = parse_request(&req, "/h").unwrap();
+        Extras::parse(&req, &mut q, sels, false, true, "/h").unwrap();
+        let p = b"/src/main.rs";
+        assert!(q.path_re.as_ref().unwrap().is_match(p));
+        assert!(q.match_path(p, KIND_FILE, 1, 1).is_some());
+        assert!(q.match_path(b"/src/main.c", KIND_FILE, 1, 1).is_none());
+    }
+
+    #[test]
+    fn zero_limit_never_repeats_the_offset() {
+        let req = json!({"op":"grep","pattern":"foo","offset":5,"limit":0});
+        let (mut q, sels) = parse_request(&req, "/h").unwrap();
+        let x = Extras::parse(&req, &mut q, sels, false, true, "/h").unwrap();
+        for incomplete in [false, true] {
+            let mut files = vec![0, 1, 2, 3, 4, 5];
+            assert_eq!(offset_next(&x, &mut files, q.limit, incomplete), None);
+            assert!(files.is_empty());
+        }
+    }
+
+    #[test]
+    fn grep_routing_and_parsing_agree_on_tabs() {
+        let req = json!({"q":"src\tgrep:\"a\tb\""});
+        assert!(is_grep_req(&req));
+        let (q, _) = parse_request(&req, "/h").unwrap();
+        assert_eq!(q.grep.as_deref(), Some("a\tb"));
     }
 }
