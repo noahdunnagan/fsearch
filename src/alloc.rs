@@ -192,7 +192,9 @@ unsafe impl GlobalAlloc for Alloc {
         // A thread that keeps blocks moves one to grow it: malloc's realloc
         // is slow in its space-efficient mode.
         if l.size() < BIG && new_size < BIG && l.align() <= 16 && FREE.with(|f| unsafe { (*f.get()).on }) {
-            if new_size <= l.size() && list(l.size()) < LISTS {
+            // A later free only knows the new size. Moving across lists
+            // would charge a large block to a much smaller size class.
+            if new_size <= l.size() && list(l.size()) == list(new_size) && list(l.size()) < LISTS {
                 return p;
             }
             let q = unsafe { self.alloc(Layout::from_size_align_unchecked(new_size, l.align())) };
@@ -290,23 +292,27 @@ mod tests {
     }
 
     #[test]
-    fn shrink_non_list_block_does_not_pin_huge_alloc_on_small_list() {
+    fn shrink_moves_blocks_that_would_be_cached_on_a_smaller_list() {
         std::thread::spawn(|| {
             keep_on_this_thread();
-            let big = Layout::from_size_align(256 * 1024, 8).unwrap();
-            let p = unsafe { Alloc.alloc(big) };
-            assert!(!p.is_null());
-            unsafe { p.write_bytes(0xAB, 64) };
-            let q = unsafe { Alloc.realloc(p, big, 32) };
-            assert!(!q.is_null());
-            assert_ne!(q, p, "shrinking non-list block must not keep huge block in place");
-            assert!(unsafe { std::slice::from_raw_parts(q, 32) }.iter().all(|&b| b == 0xAB));
             let small = Layout::from_size_align(32, 8).unwrap();
-            unsafe { Alloc.dealloc(q, small) };
-            let r = unsafe { Alloc.alloc(small) };
-            assert_ne!(r, p, "32-byte free list must not hold the 256 KiB allocation");
-            unsafe { Alloc.dealloc(r, small) };
-            drain();
+            // Cover both a block on the 64 KiB list and one above all lists.
+            for size in [96 * 1024, 256 * 1024] {
+                let big = Layout::from_size_align(size, 8).unwrap();
+                let p = unsafe { Alloc.alloc(big) };
+                assert!(!p.is_null());
+                unsafe { p.write_bytes(0xAB, 64) };
+                let q = unsafe { Alloc.realloc(p, big, small.size()) };
+                assert!(!q.is_null());
+                assert_ne!(q, p, "kept a {size}-byte block in place");
+                assert!(unsafe { std::slice::from_raw_parts(q, 32) }.iter().all(|&b| b == 0xAB));
+                unsafe { Alloc.dealloc(q, small) };
+                let r = unsafe { Alloc.alloc(small) };
+                assert!(!r.is_null());
+                assert_ne!(r, p, "32-byte free list held a {size}-byte block");
+                unsafe { Alloc.dealloc(r, small) };
+                drain();
+            }
         })
         .join()
         .unwrap();
