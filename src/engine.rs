@@ -415,7 +415,7 @@ impl Engine {
                         None => {
                             let i = h.idx as usize;
                             live.base.path(i, &mut p);
-                            (live.base.kind(i), live.base.size_of(i), live.base.mtime(i))
+                            (live.kind(i), live.base.size_of(i), live.base.mtime(i))
                         }
                     };
                     Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(&p)), kind, size, mtime, score: h.score }
@@ -1436,7 +1436,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         {
             let g = shared.live.read().unwrap();
             let live = g.as_ref().unwrap();
-            (pending, n_base) = (live.over.len() + live.dead_count, live.base.n);
+            (pending, n_base) = (live.pending(), live.base.n);
             stale = live.event_id != live.base.event_id;
         };
         let asked = shared.save_requested.swap(false, Ordering::Relaxed);

@@ -3477,7 +3477,7 @@ impl<'a> Scan<'a> {
     fn score(&self, i: usize, p: u32, nh: NameHit, memo: DirMemo, floor: u64, pbuf: &mut Vec<u8>, re: Option<&regex::bytes::Regex>) -> Option<u64> {
         let idx = &self.live.base;
         let q = self.q;
-        let k = idx.kind(i);
+        let k = self.live.kind(i);
         if !q.kind_ok(k) || self.ranges.is_some_and(|r| !in_ranges(r, i as u32)) {
             return None;
         }

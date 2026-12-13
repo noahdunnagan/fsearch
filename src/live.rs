@@ -68,6 +68,9 @@ pub struct Live {
     pub base: Index,
     dead: Vec<u64>,
     pub dead_count: usize,
+    /// Base directories whose hidden flag has changed. Replacing the directory
+    /// with an overlay entry would disconnect its indexed children.
+    hidden_flips: HashSet<u32>,
     pub over: BTreeMap<Vec<u8>, OEnt>,
     /// `over` laid out for searches.
     pub flat: Flat,
@@ -116,6 +119,7 @@ impl Live {
             base,
             dead: vec![0; words],
             dead_count: 0,
+            hidden_flips: HashSet::new(),
             over: BTreeMap::new(),
             flat: Flat::default(),
             event_id,
@@ -158,11 +162,23 @@ impl Live {
         self.dead[i as usize >> 6] & (1 << (i & 63)) != 0
     }
 
+    /// Current kind and flags of a live base entry.
+    #[inline]
+    pub fn kind(&self, i: usize) -> u8 {
+        let kind = self.base.kind(i);
+        if kind & 3 == KIND_DIR && self.hidden_flips.contains(&(i as u32)) { kind ^ walk::FLAG_HIDDEN } else { kind }
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.over.len() + self.dead_count + self.hidden_flips.len()
+    }
+
     fn kill(&mut self, i: u32) {
         let w = &mut self.dead[i as usize >> 6];
         if *w & (1 << (i & 63)) == 0 {
             *w |= 1 << (i & 63);
             self.dead_count += 1;
+            self.hidden_flips.remove(&i);
         }
     }
 
@@ -371,9 +387,13 @@ impl Live {
                         self.kill_subtree(c as u32);
                         let scan = f.scans.remove(&child);
                         self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR
-                        && (was_kind != now.kind || self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime)
-                    {
+                    } else if now.kind & 3 == KIND_DIR {
+                        if (was_kind ^ now.kind) & walk::FLAG_HIDDEN != 0 {
+                            self.hidden_flips.insert(c as u32);
+                        } else {
+                            self.hidden_flips.remove(&(c as u32));
+                        }
+                    } else if was_kind != now.kind || self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime {
                         self.kill(c as u32);
                         self.put(child, now);
                     }
@@ -499,7 +519,7 @@ impl Live {
                         continue;
                     }
                     let name = self.base.name(c);
-                    let k = self.base.kind(c);
+                    let k = self.kind(c);
                     let sub = self.base.dir_of(c as u32);
                     let cp = sub.map(|_| join(&path, &name));
                     push(&mut l, &name, k, self.base.size_of(c), self.base.mtime(c), cp, sub);
@@ -859,5 +879,36 @@ mod tests {
         let mut left: Vec<String> = live.priors.keys().map(|k| String::from_utf8_lossy(&k[root.len()..]).into_owned()).collect();
         left.sort();
         assert_eq!(left, ["/sub2"]);
+    }
+
+    #[test]
+    fn directory_hidden_flag_survives_compaction_with_its_children() {
+        let d = std::env::temp_dir().join(format!("fsearch-hidden-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        std::fs::create_dir_all(d.join("child/sub")).unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let a = join(&root, b"child");
+        let mut live = Live::new(base_for(&root));
+        let i = live.base_alive(&a).unwrap() as usize;
+        let query = crate::Query::parse("child kind:dir", "/").unwrap();
+        let score = |live: &Live| crate::query::Searcher { live }.search(&query).into_iter().find(|h| h.idx as usize == i).unwrap().score;
+        let visible = score(&live);
+        let c = std::ffi::CString::new(a.as_slice()).unwrap();
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_HIDDEN) }, 0);
+        live.apply_dir(&root, false);
+        live.apply_dir(&root, false);
+        assert_ne!(live.kind(i) & walk::FLAG_HIDDEN, 0);
+        assert!(score(&live) < visible);
+        let saved = Index::build(live.to_listings(), 0, 0, b"");
+        assert_ne!(saved.kind(saved.lookup(&a).unwrap() as usize) & walk::FLAG_HIDDEN, 0);
+        assert!(saved.lookup(&join(&a, b"sub")).is_some());
+
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), 0) }, 0);
+        live.apply_dir(&root, false);
+        assert_eq!(score(&live), visible);
+        assert!(live.hidden_flips.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
