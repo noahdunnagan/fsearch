@@ -1244,6 +1244,9 @@ pub fn dec_size(v: u32) -> u64 {
 /// The stored size meets inclusive `[lo, hi]`. Below 2 GiB it is exact.
 /// Above, it is the start of a 2 MiB bucket, and the true size is anywhere in that bucket.
 pub fn bucket_holds(raw: u32, lo: u64, hi: u64) -> bool {
+    if lo > hi {
+        return false;
+    }
     let dec = dec_size(raw);
     if raw & (1 << 31) == 0 { dec >= lo && dec <= hi } else { dec <= hi && dec.saturating_add(1 << 21) > lo }
 }

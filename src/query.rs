@@ -4253,6 +4253,8 @@ mod tests {
         let n = |q: &str| Searcher { live: &live }.search(&Query::parse(q, "/h").unwrap()).len();
         assert_eq!(n("size:>3gb big"), 1);
         assert_eq!(n("size:>3011mb big"), 0);
+        assert_eq!(n("size:3001000000..3001000000"), 1);
+        assert_eq!(n("size:3001000001..3001000000"), 0);
         let small = Live::new(Index::build(vec![Listing { id: 0, names: b"big".to_vec(), ents: vec![ent(1000)] }], 0, 0, b"/h"));
         let n = |q: &str| Searcher { live: &small }.search(&Query::parse(q, "/h").unwrap()).len();
         assert_eq!(n("size:>500b big"), 1);
