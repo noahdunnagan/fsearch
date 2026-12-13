@@ -523,20 +523,36 @@ impl Git {
             let cached = self.run(&r.root, &["diff", "--cached", "--name-only", "-z", "--no-ext-diff", "--no-textconv"], &[])?;
             let now: HashSet<&[u8]> = cached.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
             let was: HashSet<&[u8]> = s.files.iter().filter(|(_, b)| **b & STAGED != 0).map(|(p, _)| &p[..]).collect();
-            // Staging a file inside a collapsed untracked/ignored dir splits it:
-            // ask git for that dir recursively so remaining siblings stay listed.
-            for p in s.dirs.keys() {
-                if now.union(&was).any(|r| *r == p.as_ref() || (r.starts_with(p.as_ref()) && r.get(p.len()) == Some(&b'/'))) {
-                    specs.push([b":(literal)", p.as_ref()].concat());
-                }
-            }
             specs.extend(now.union(&was).map(|p| [b":(literal)", *p].concat()));
             let h = self.head(&r.root);
             if h != s.head {
+                // A file staged and committed between two events may appear
+                // in neither set. Refresh both sides of renames as well.
+                let (Ok(prev), Ok(next)) = (std::str::from_utf8(s.head.trim_ascii()), std::str::from_utf8(h.trim_ascii())) else {
+                    return self.read_all(r);
+                };
+                let args = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--end-of-options", prev, next, "--"];
+                let Some(changed) = self.run(&r.root, &args, &[]) else {
+                    // First commit or an old commit no longer available.
+                    return self.read_all(r);
+                };
+                specs.extend(changed.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| [b":(literal)", p].concat()));
                 (s.history, s.at) = self.history_of(&r.root);
                 s.head = h;
             }
         }
+        // Staging or committing inside a collapsed directory splits it.
+        // Ask for the directory too, so its siblings stay listed.
+        let mut split = HashSet::new();
+        for path in specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")) {
+            for cut in memchr::memchr_iter(b'/', path) {
+                if let Some((dir, _)) = s.dirs.get_key_value(&path[..cut]) {
+                    split.insert(dir.as_ref());
+                    break;
+                }
+            }
+        }
+        specs.extend(split.into_iter().map(|dir| [b":(literal)", dir].concat()));
         if specs.len() > MAX_PATHSPECS {
             return self.read_all(r);
         }
@@ -551,11 +567,7 @@ impl Git {
         };
         let restaged: HashSet<Vec<u8>> = specs.iter().filter_map(|s| s.strip_prefix(b":(literal)")).map(<[u8]>::to_vec).collect();
         s.files.retain(|p, _| !covered(p) && !restaged.contains(&p[..]));
-        s.dirs.retain(|p, _| {
-            !covered(p)
-                && !dirs.contains_key(p.as_ref())
-                && !restaged.iter().any(|r| r == p.as_ref() || (r.starts_with(p.as_ref()) && r.get(p.len()) == Some(&b'/')))
-        });
+        s.dirs.retain(|p, _| !covered(p) && !dirs.contains_key(p.as_ref()) && !restaged.contains(p.as_ref()));
         note_ignores(&mut s, &r.root, &found);
         for (path, bits) in found {
             insert(&mut s, path, bits);
@@ -842,6 +854,13 @@ mod tests {
         assert_eq!(snap1.dirs.get(b"newdir".as_slice()), None);
         assert_eq!(snap1.status(b"newdir/a.txt"), 0);
         assert_eq!(snap1.status(b"newdir/b.txt"), UNTRACKED);
+
+        // The same add and commit may arrive together, with no intermediate
+        // status refresh and no working tree event.
+        let batched = g.update(&r, &old, HashMap::new(), true).unwrap();
+        assert_eq!(batched.dirs.get(b"newdir".as_slice()), None);
+        assert_eq!(batched.status(b"newdir/a.txt"), 0);
+        assert_eq!(batched.status(b"newdir/b.txt"), UNTRACKED);
 
         // 2. Direct event on `d = b"a/b"` after `a/b/c.txt` is committed clears `s.dirs["a/b"]`.
         run_git(root, &["add", "a/b/c.txt"]);
