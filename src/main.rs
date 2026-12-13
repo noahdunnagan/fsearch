@@ -56,20 +56,21 @@ enum Cmd {
 }
 
 fn dispatch(args: &[String]) -> Cmd {
-    // `--json` may come anywhere, so take it out before picking the command.
+    // A JSON search can name a daemon command. Only run those commands
+    // when the original arguments match exactly, with no search flags.
     let json = args.iter().any(|a| a == "--json");
     let strs: Vec<&str> = args.iter().map(String::as_str).filter(|&a| a != "--json").collect();
     match strs.as_slice() {
         [] | ["-h" | "--help", ..] => Cmd::Help,
-        ["serve"] => Cmd::Serve,
+        ["serve"] if !json => Cmd::Serve,
         ["stdio"] => Cmd::Stdio,
         ["mcp"] => Cmd::Mcp,
         ["status"] => Cmd::Status,
         ["version" | "--version"] => Cmd::Version,
         ["bench", rest @ ..] => Cmd::Bench(rest.join(" ")),
-        ["install"] => Cmd::Install { login: false },
-        ["install", "--login"] => Cmd::Install { login: true },
-        ["uninstall"] => Cmd::Uninstall,
+        ["install"] if !json => Cmd::Install { login: false },
+        ["install", "--login"] if !json => Cmd::Install { login: true },
+        ["uninstall"] if !json => Cmd::Uninstall,
         _ => Cmd::Search { query: strs.join(" "), json },
     }
 }
@@ -358,5 +359,16 @@ mod tests {
         assert_eq!(dispatch(&s(&["status", "--json"])), Cmd::Status);
         assert_eq!(dispatch(&s(&["--json", "status"])), Cmd::Status);
         assert_eq!(dispatch(&s(&["--json", "foo", "bar"])), Cmd::Search { query: "foo bar".into(), json: true });
+    }
+
+    #[test]
+    fn json_searches_do_not_manage_the_daemon() {
+        for words in [&["uninstall"][..], &["install"], &["install", "--login"], &["serve"]] {
+            for pos in 0..=words.len() {
+                let mut args = s(words);
+                args.insert(pos, "--json".into());
+                assert_eq!(dispatch(&args), Cmd::Search { query: words.join(" "), json: true });
+            }
+        }
     }
 }
