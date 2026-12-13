@@ -410,6 +410,7 @@ impl Session {
         let req = |pattern: &str, regex: bool, globs: &[String], offset: usize| {
             let mut r = json!({
                 "op": "grep", "pattern": pattern, "mode": if regex { "regex" } else { "literal" },
+                "match_window": regex && matches!(mode, Out::Content),
                 "q": p.filters.join(" "), "offset": offset, "budget_ms": 2000, "git": true, "ignored": false,
                 // Pages hold `max` lines, several a file: about half as many files do.
                 "limit": if matches!(mode, Out::Content) { max / 2 + 1 } else { max },
@@ -731,7 +732,8 @@ impl View {
                                 out.push(format!("{c}-{}", clip(body[c - 1], "", 160)));
                             }
                         }
-                        let col = regex.then(|| m["col"].as_u64().map(|c| c as usize)).flatten();
+                        // Ranges refer to the preview. Fall back to the full-line column on older daemons.
+                        let col = regex.then(|| m["ranges"][0][0].as_u64().or_else(|| m["col"].as_u64()).map(|c| c as usize)).flatten();
                         out.push(format!("{ln}:{}", clip_at(text, if regex { "" } else { pattern }, col, 160)));
                         last = ln;
                         let after = if context > 0 {
@@ -1481,5 +1483,36 @@ mod tests {
             asks: Default::default(),
         };
         assert_eq!(s.grep(&json!({"query": "   "}), false).unwrap_err(), "grep needs a query");
+    }
+
+    #[test]
+    fn regex_match_beyond_the_daemon_preview() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-long-regex-{}.txt", std::process::id()));
+        std::fs::write(&path, format!("{}needle{}\n{}needle\n{}needle", "z".repeat(450), "y".repeat(500), "a".repeat(398), "界".repeat(150)))
+            .unwrap();
+        let mut g = fsearch::Grep::new("need.e", fsearch::GrepMode::Regex).unwrap();
+        let grep = |g: &fsearch::Grep| fsearch::content::grep_file(g, path.as_os_str().as_encoded_bytes());
+        assert_eq!(grep(&g).files[0].lines[0].1, "z".repeat(400));
+        g.match_window = true;
+        g.before = 1;
+        let r = grep(&g);
+        std::fs::remove_file(&path).unwrap();
+        let f = &r.files[0];
+        assert_eq!(f.hits[0].col, 450);
+        assert_eq!(f.hits[1].before, ["z".repeat(400)]);
+        let matches: Vec<_> = f
+            .lines
+            .iter()
+            .zip(&f.hits)
+            .map(|((n, t), h)| {
+                let (a, b) = h.ranges[0];
+                assert_eq!(&t[a..b], "needle");
+                assert!(!t.contains('\u{fffd}'));
+                json!({"line":n, "text":t, "col":h.col, "ranges":h.ranges})
+            })
+            .collect();
+        let r = json!({"files":[{"path": path, "matches": matches}]});
+        let out = View { base: "/".into(), head: None }.list_matches(&r, "need.e", true, None, Out::Content, 20, 0, 0, None);
+        assert_eq!(out.matches("needle").count(), 3);
     }
 }

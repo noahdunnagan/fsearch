@@ -3357,6 +3357,9 @@ pub struct Grep {
     /// Lines of context to give before and after each matched line.
     pub before: usize,
     pub after: usize,
+    /// Shift a long line's preview to include its first match. The column
+    /// stays relative to the full line, the ranges to the preview.
+    pub match_window: bool,
     /// Tell which matched lines define the name they matched (`Hit::def`).
     pub defs: bool,
     /// Candidates to pass over: the `next` of the page before.
@@ -3406,6 +3409,7 @@ impl Grep {
             budget: Some(std::time::Duration::from_millis(250)),
             before: 0,
             after: 0,
+            match_window: false,
             defs: false,
             skip: 0,
             re: std::sync::OnceLock::new(),
@@ -3553,8 +3557,8 @@ fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
 
 pub struct FileMatches {
     pub path: Vec<u8>,
-    /// The lines holding a match: number, and text (the line's first 400
-    /// bytes, trailing space trimmed).
+    /// The lines holding a match: number and text (the first 400 bytes
+    /// unless shifted by `Grep::match_window`, trailing space trimmed).
     pub lines: Vec<(usize, String)>,
     /// Per line, where its matches are and the lines around it.
     pub hits: Vec<Hit>,
@@ -3782,14 +3786,23 @@ fn lines_at(g: &Grep, buf: &[u8], found: impl Iterator<Item = (usize, usize)>) -
             }
             line_no += memchr::memchr_iter(b'\n', &buf[counted..start]).count();
             counted = start;
-            ls = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
+            let line_start = memchr::memrchr(b'\n', &buf[..start]).map_or(0, |p| p + 1);
+            ls = line_start;
+            if g.match_window && end > line_start + 400 {
+                // Leave room for the match. Don't begin on a continuation byte.
+                let lead = 400usize.saturating_sub(end - start).min(128);
+                ls = start.saturating_sub(lead).max(line_start);
+                while ls < start && buf[ls] & 0xC0 == 0x80 {
+                    ls += 1;
+                }
+            }
             le = memchr::memchr(b'\n', &buf[start..]).map_or(buf.len(), |p| start + p);
-            raw = &buf[ls..le.min(ls + 400)];
+            raw = cap_line(&buf[ls..le]);
             let text = String::from_utf8_lossy(raw);
             utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
             lines.push((line_no, text.trim_end().to_string()));
-            let (before, after) = (lines_before(buf, ls, g.before), lines_after(buf, le, g.after));
-            hits.push(Hit { col: start - ls, before, after, ..Default::default() });
+            let (before, after) = (lines_before(buf, line_start, g.before), lines_after(buf, le, g.after));
+            hits.push(Hit { col: start - line_start, before, after, ..Default::default() });
         }
         // Offsets in the shown text (past invalid UTF-8, after its replacements).
         let text = &lines.last().unwrap().1;
@@ -3840,7 +3853,19 @@ fn on_lines<'a>(re: &'a Regex, buf: &'a [u8]) -> impl Iterator<Item = (usize, us
 
 /// A line as shown: its first 400 bytes, trailing space trimmed.
 fn shown(line: &[u8]) -> String {
-    String::from_utf8_lossy(&line[..line.len().min(400)]).trim_end().to_string()
+    String::from_utf8_lossy(cap_line(line)).trim_end().to_string()
+}
+
+/// The first 400 bytes of a line, cut before a character that would not fit.
+fn cap_line(line: &[u8]) -> &[u8] {
+    if line.len() <= 400 {
+        return line;
+    }
+    let mut cut = 400;
+    while cut > 397 && line[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    &line[..cut]
 }
 
 /// Up to `n` lines before the line starting at `ls`, in order.

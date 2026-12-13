@@ -782,6 +782,7 @@ fn grep(v: &Value, cx: &Ctx) -> Result<Value, String> {
         g.budget = (ms > 0).then(|| Duration::from_millis(ms));
     }
     (g.before, g.after) = (num("before").or(num("context")).unwrap_or(0), num("after").or(num("context")).unwrap_or(0));
+    g.match_window = v.get("match_window").and_then(Value::as_bool).unwrap_or(false);
     g.defs = v.get("defs").and_then(Value::as_bool).unwrap_or(false);
     g.skip = num("cursor").unwrap_or(0);
     let t = Instant::now();
