@@ -3262,14 +3262,19 @@ fn above_home(d: &[u8], r: bool, home: &[u8]) -> bool {
     r && home.starts_with(d) && d.len() < home.len() && (d.ends_with(b"/") || home[d.len()..].starts_with(b"/"))
 }
 
+/// A recursive change above home is a change to all of home. Use the
+/// same key for the debounce queue and the files marked dirty until sync.
+pub(crate) fn sync_target(dir: Vec<u8>, recursive: bool, home: &[u8]) -> (Vec<u8>, bool) {
+    if above_home(&dir, recursive, home) { (home.to_vec(), true) } else { (dir, recursive) }
+}
+
 /// What should be indexed under these folders (direct children unless
 /// recursive) as the name index has them now, for `Dirty::mark`.
 pub fn wanted_now(live: &Live, home: &[u8], dirs: &[(Vec<u8>, bool)]) -> Vec<(Vec<u8>, bool, Docs)> {
     let look = |p: &[u8]| in_index(live, p);
     let mut scope = Scope::new(home, &look);
     // A subtree containing home (e.g. "/" rescanned): all of home, once.
-    let mut targets: Vec<(Vec<u8>, bool)> =
-        dirs.iter().map(|(d, r)| if above_home(d, *r, home) { (home.to_vec(), true) } else { (d.clone(), *r) }).collect();
+    let mut targets: Vec<(Vec<u8>, bool)> = dirs.iter().map(|(d, r)| sync_target(d.clone(), *r, home)).collect();
     targets.sort();
     targets.dedup();
     targets
@@ -4999,12 +5004,24 @@ mod tests {
             Listing { id: 2, names: b"a.txt".to_vec(), ents: vec![file(0, 5)] },
         ];
         let live = Live::new(crate::index::Index::build(ls, 0, 0, b"/Users/me"));
-        let now = wanted_now(&live, b"/Users/me", &[(b"/Users".to_vec(), true), (b"/".to_vec(), true)]);
+        let changes = [(b"/Users".to_vec(), true), (b"/".to_vec(), true)];
+        let now = wanted_now(&live, b"/Users/me", &changes);
         assert_eq!(now.len(), 1);
         assert_eq!(now[0].0, b"/Users/me");
         assert!(now[0].1);
         assert_eq!(now[0].2.len(), 1);
         assert_eq!(now[0].2.path(0), b"/Users/me/a.txt");
+
+        let content = Content::open_shared(std::env::temp_dir().join(format!("fsearch-dirty-{}", std::process::id())));
+        let dirty = Dirty::default();
+        dirty.mark(&content, now);
+        let q = Query::parse("", "/Users/me").unwrap();
+        assert_eq!(dirty.files(&q), [b"/Users/me/a.txt".to_vec()]);
+        let pending = changes.map(|(d, r)| sync_target(d, r, b"/Users/me"));
+        assert_eq!(pending[0], pending[1]);
+        dirty.clear(&pending[..1]);
+        assert!(dirty.files(&q).is_empty());
+        assert_eq!(sync_target(b"/Users".to_vec(), false, b"/Users/me"), (b"/Users".to_vec(), false));
     }
 
     /// `Content::open_shared` retries when the manifest swaps and unlinks a
@@ -5013,9 +5030,10 @@ mod tests {
     fn open_shared_retries_on_concurrent_manifest_swap_and_stops_on_missing() {
         let d = std::env::temp_dir().join(format!("fsearch-open-retry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("idx")).unwrap();
+        // Segment reads refuse symlinks, including macOS's /var alias.
+        let d = d.canonicalize().unwrap();
         let idx = d.join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        let idx = idx.canonicalize().unwrap();
         for (id, name, text) in [(1u64, "a.txt", "alpha\n"), (2u64, "b.txt", "beta\n")] {
             let p = d.join(name);
             std::fs::write(&p, text).unwrap();
