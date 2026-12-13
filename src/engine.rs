@@ -8,7 +8,7 @@ use crate::index::Index;
 use crate::live::{Applied, Live};
 use crate::query::{Query, Searcher};
 use crate::walk::{self, KIND_DIR, Listing, NONE, RawEnt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1179,6 +1179,43 @@ impl Lazy {
     }
 }
 
+/// Give an incomplete listing one delayed retry. Further failures wait
+/// for a real event, so a denied folder cannot keep the updater busy.
+#[derive(Default)]
+struct Retries(HashMap<Vec<u8>, (bool, Instant)>);
+
+impl Retries {
+    // Journal recovery can relist folders before the loop starts or after a stream gap.
+    fn after_relist(&mut self, shared: &Shared) {
+        let mut g = shared.live.write().unwrap();
+        self.schedule(g.as_mut().unwrap(), &HashSet::new(), Instant::now());
+    }
+
+    fn schedule(&mut self, live: &mut Live, retried: &HashSet<Vec<u8>>, now: Instant) {
+        for (path, recursive) in live.stale.drain(..) {
+            if !retried.contains(&path) {
+                self.0.entry(path).or_insert((false, now + Duration::from_secs(5))).0 |= recursive;
+            }
+        }
+    }
+
+    fn due(&mut self, dirs: &mut HashMap<Vec<u8>, (bool, u64)>, now: Instant) -> HashSet<Vec<u8>> {
+        let mut retried = HashSet::new();
+        self.0.retain(|path, &mut (recursive, at)| {
+            if let Some((r, _)) = dirs.get_mut(path) {
+                *r |= recursive;
+            } else if at <= now {
+                dirs.insert(path.clone(), (recursive, 0));
+                retried.insert(path.clone());
+            } else {
+                return true;
+            }
+            false
+        });
+        retried
+    }
+}
+
 fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     let mut last_save = Instant::now();
     let mut last_follow = Instant::now();
@@ -1200,6 +1237,8 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     // The stream the events above came from.
     let mut stream = shared.streams.load(Ordering::Relaxed);
     let mut pace = Pace::default();
+    let mut retries = Retries::default();
+    retries.after_relist(shared);
     // Churn folders' pending changes, batched by lazy unit.
     let mut lazy = Lazy::default();
     loop {
@@ -1218,6 +1257,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         }
         if let Some(w) = lazy.wait(Instant::now()) {
             wait = wait.min(w);
+        }
+        if let Some(next) = retries.0.values().map(|&(_, t)| t).min() {
+            wait = wait.min(next.saturating_duration_since(Instant::now()));
         }
         let mut events = match rx.recv_timeout(wait) {
             Ok(b) => b,
@@ -1302,6 +1344,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         }
         let now = Instant::now();
         pace.sort(&mut dirs, now);
+        let retried = retries.due(&mut dirs, now);
         let had_dirs = !dirs.is_empty();
         if had_dirs {
             // The folders listed now (a held one is told when it is due).
@@ -1338,6 +1381,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                 // with folders held back or lazy changes pending, only up
                 // to their first event.
                 live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
+                retries.schedule(live, &retried, Instant::now());
                 trees.append(&mut live.trees);
             }
             let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
@@ -1370,6 +1414,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     }
                 }
                 live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
+                retries.schedule(live, &retried, Instant::now());
                 trees.append(&mut live.trees);
             }
             let (rec, flat): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, r)| *r);
@@ -1397,6 +1442,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if let Some((why, flags)) = relist_due {
             if relist_in(last_relist, Instant::now()).is_none() {
                 relist_changed(shared, why, flags);
+                retries.after_relist(shared);
                 (gap, replays, relist_due, last_relist) = (None, 0, None, Some(Instant::now()));
             }
         } else if let Some(from) = replay {
@@ -1877,6 +1923,33 @@ mod tests {
         pace.listed(b"/g", Duration::from_secs(1), now);
         pace.sort(&mut dirs, now);
         assert!(dirs.contains_key(b"/g".as_slice()) && pace.held.len() == 1, "a restoration is listed");
+    }
+
+    #[test]
+    fn listing_failures_retry_once_and_coalesce() {
+        let now = Instant::now();
+        let mut live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        let path = b"/tmp/stale".to_vec();
+        let mut retries = Retries::default();
+        let mut dirs = HashMap::new();
+        live.stale.extend([(path.clone(), false), (path.clone(), true)]);
+        retries.schedule(&mut live, &HashSet::new(), now);
+        assert!(retries.due(&mut dirs, now).is_empty());
+        assert!(dirs.is_empty());
+        let later = now + Duration::from_secs(5);
+        let retried = retries.due(&mut dirs, later);
+        assert_eq!(dirs.remove(&path), Some((true, 0)));
+        live.stale.push((path.clone(), true));
+        retries.schedule(&mut live, &retried, later);
+        assert!(retries.0.is_empty());
+
+        // A new change takes precedence and keeps its event id.
+        live.stale.push((path.clone(), true));
+        retries.schedule(&mut live, &HashSet::new(), later);
+        dirs.insert(path.clone(), (false, 42));
+        assert!(retries.due(&mut dirs, later).is_empty());
+        assert_eq!(dirs[&path], (true, 42));
+        assert!(retries.0.is_empty());
     }
 
     /// A follower that takes over restores the folders the saved index

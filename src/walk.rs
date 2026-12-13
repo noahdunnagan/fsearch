@@ -340,20 +340,27 @@ fn raise_fd_limit() {
 /// List a single directory (no recursion). Subdirectories come back with
 /// `child == NONE`. Used by the live updater.
 pub fn list_one(path: &[u8]) -> Option<Listing> {
+    let (l, complete) = list_partial(path);
+    complete.then_some(l)
+}
+
+/// The live updater can keep entries seen before an error, but must not
+/// infer deletions from an incomplete listing.
+pub(crate) fn list_partial(path: &[u8]) -> (Listing, bool) {
+    let mut l = Listing::default();
     if blocked(path) {
-        return None;
+        return (l, false);
     }
-    let mut l = Listing { id: 0, names: Vec::new(), ents: Vec::new() };
-    if !list_into(path, &mut l) {
-        // Gone, or no longer a folder: it holds no tag now.
+    let complete = list_into(path, &mut l);
+    if complete {
+        learn_cachedir(Some(path), &l);
+    } else if l.ents.is_empty() {
         learn_cachedir(Some(path), &Listing::default());
-        return None;
     }
-    learn_cachedir(Some(path), &l);
     for e in &mut l.ents {
         e.kind &= !MAYBE_EMPTY;
     }
-    Some(l)
+    (l, complete)
 }
 
 // O_NOFOLLOW only checks the last component of a full path; O_NOFOLLOW_ANY

@@ -76,6 +76,8 @@ pub struct Live {
     /// Paths of directories added or removed since last drained; the
     /// content index re-syncs these whole subtrees.
     pub trees: Vec<Vec<u8>>,
+    /// Incomplete listings to retry, drained by the apply loop.
+    pub(crate) stale: Vec<(Vec<u8>, bool)>,
     /// The last name search's scored names, reused while you type.
     pub names_cache: crate::query::NameCache,
     /// Wall-clock second up to which every change is known applied.
@@ -85,6 +87,7 @@ pub struct Live {
 }
 
 /// What `Live::fetch` read from disk for one folder update.
+#[derive(Default)]
 pub struct Fetched {
     path: Vec<u8>,
     recursive: bool,
@@ -92,8 +95,22 @@ pub struct Fetched {
     attrs: Option<OEnt>,
     listing: Option<Listing>,
     scans: HashMap<Vec<u8>, Vec<Listing>>,
-    /// Ids of the listings in a recursive update's scan that failed.
+    /// Incomplete listings by id in the recursive scan, or 0 for a flat listing.
     failed: Vec<u32>,
+    /// A flat update can also discover entire new subtrees.
+    stale_children: Vec<Vec<u8>>,
+}
+
+impl Fetched {
+    // A transient stat failure also leaves the old entries in place.
+    fn stat(&mut self) {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match try_lstat(&self.path) {
+            Ok(attrs) => self.attrs = Some(attrs),
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+            Err(_) => self.failed.push(0),
+        }
+    }
 }
 
 pub enum Applied {
@@ -122,6 +139,7 @@ impl Live {
             flat: Flat::default(),
             event_id,
             trees: Vec::new(),
+            stale: Vec::new(),
             names_cache: Default::default(),
             synced_at,
             priors: HashMap::new(),
@@ -217,8 +235,7 @@ impl Live {
     /// any folder that will be new to the index. Needs only `&self`, so the
     /// caller does this under a read lock and searches keep answering.
     pub fn fetch(&self, path: &[u8], recursive: bool) -> Fetched {
-        let p = normalize(path);
-        let mut f = Fetched { path: p, recursive, blocked: false, attrs: None, listing: None, scans: HashMap::new(), failed: Vec::new() };
+        let mut f = Fetched { path: normalize(path), recursive, ..Default::default() };
         // Not even an lstat inside folders we may not touch.
         if walk::blocked(&f.path) {
             f.blocked = true;
@@ -226,7 +243,7 @@ impl Live {
         }
         if recursive {
             if f.path != b"/" {
-                f.attrs = lstat(&f.path);
+                f.stat();
                 // Flagged as a scan would, so the mounted volume isn't crawled.
                 if let Some(a) = f.attrs.as_mut().filter(|a| a.kind & 3 == KIND_DIR && walk::is_mount(&f.path)) {
                     a.kind |= FLAG_MOUNT;
@@ -239,10 +256,16 @@ impl Live {
             }
             return f;
         }
-        let Some(listing) = walk::list_one(&f.path) else {
-            f.attrs = lstat(&f.path);
-            return f;
-        };
+        let (listing, complete) = walk::list_partial(&f.path);
+        if !complete {
+            f.stat();
+            if f.attrs.is_some_and(|a| a.kind & 3 == KIND_DIR) {
+                f.failed.push(0);
+            }
+            if listing.ents.is_empty() || f.failed.is_empty() {
+                return f;
+            }
+        }
         // Children that will be added as folders get their subtree scanned now.
         let cur = self.current_children(&f.path);
         for r in &listing.ents {
@@ -257,7 +280,10 @@ impl Live {
             };
             if !was_dir {
                 let child = join(&f.path, name);
-                let ls = walk::scan(&child, 4);
+                let (ls, failed) = walk::scan_failing(&child, 4);
+                if !failed.is_empty() {
+                    f.stale_children.extend(failed_paths(&ls, &failed, &child).into_values());
+                }
                 f.scans.insert(child, ls);
             }
         }
@@ -292,6 +318,10 @@ impl Live {
             return Applied::Done;
         }
         let p = std::mem::take(&mut f.path);
+        if f.attrs.is_none() && !f.failed.is_empty() && f.listing.is_none() {
+            self.stale.push((p, f.recursive));
+            return Applied::Done;
+        }
         if f.recursive {
             if p == b"/" {
                 return Applied::Rebuild;
@@ -300,8 +330,9 @@ impl Live {
                 self.remove_path(&p);
                 return Applied::Done;
             };
-            // A folder that is there but could not be listed keeps what the index holds in it.
-            if f.failed.contains(&0) && self.indexed_dir(&p) {
+            // An entirely unreadable root needs no overlay copy of its subtree.
+            if f.failed.contains(&0) && f.scans[&p].iter().any(|l| l.id == 0 && l.ents.is_empty()) && self.indexed_dir(&p) {
+                self.stale.push((p, true));
                 return Applied::Done;
             }
             let scan = f.scans.remove(&p).map(|ls| self.graft_failed(ls, &f.failed, &p));
@@ -309,12 +340,16 @@ impl Live {
             self.add_new(p, attrs, scan);
             return Applied::Done;
         }
+        if !f.failed.is_empty() {
+            self.stale.push((p.clone(), false));
+        }
         let Some(listing) = f.listing else {
             if f.attrs.is_none() {
                 self.remove_path(&p);
             }
             return Applied::Done;
         };
+        self.stale.extend(f.stale_children.into_iter().map(|path| (path, true)));
         let mut cur = self.current_children(&p);
         for r in &listing.ents {
             let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
@@ -357,6 +392,10 @@ impl Live {
                 }
             }
         }
+        // Missing entries prove deletion only after a complete listing.
+        if !f.failed.is_empty() {
+            return Applied::Done;
+        }
         for (name, c) in cur {
             let child = join(&p, &name);
             match c {
@@ -382,38 +421,31 @@ impl Live {
         self.base_alive(p).is_some_and(|e| self.base.kind(e as usize) & 3 == KIND_DIR) || self.over.get(p).is_some_and(|o| o.kind & 3 == KIND_DIR)
     }
 
-    /// `scan` (of `root`) with the listings `failed` replaced by what the
-    /// index holds there, so removing `root` and adding `scan` keeps it.
-    fn graft_failed(&self, scan: Vec<Listing>, failed: &[u32], root: &[u8]) -> Vec<Listing> {
+    /// A partial read overrides the index for every entry it saw. Carry
+    /// forward only the missing children, with fresh ids for their subtrees.
+    fn graft_failed(&mut self, mut scan: Vec<Listing>, failed: &[u32], root: &[u8]) -> Vec<Listing> {
         if failed.is_empty() {
             return scan;
         }
-        let mut path_of = HashMap::from([(0, root.to_vec())]);
-        for_each_path(&scan, root, |p, r| {
-            if r.child != NONE {
-                path_of.insert(r.child, p);
-            }
-        });
+        let mut paths = failed_paths(&scan, failed, root);
         let mut next = scan.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-        let mut grafted = HashMap::new();
         let mut extra = Vec::new();
-        for id in failed {
-            let Some(path) = path_of.get(id) else { continue };
-            let mut ls = self.listings_from_index(path, *id, &mut next).into_iter();
-            grafted.insert(*id, ls.next().unwrap());
-            extra.extend(ls);
+        for l in &mut scan {
+            if let Some(path) = paths.remove(&l.id) {
+                self.fill_missing(&path, l, &mut next, &mut extra);
+                self.stale.push((path, true));
+            }
         }
-        let mut out: Vec<Listing> = scan.into_iter().map(|l| grafted.remove(&l.id).unwrap_or(l)).collect();
-        out.extend(extra);
-        out
+        scan.extend(extra);
+        scan
     }
 
-    /// What the index holds under `path`, as listings for `add_new`: `path`'s
-    /// own first, with id `id`; its folders' take ids from `next`.
-    fn listings_from_index(&self, path: &[u8], id: u32, next: &mut u32) -> Vec<Listing> {
-        let mut l = Listing { id, names: Vec::new(), ents: Vec::new() };
-        let mut more = Vec::new();
-        for (name, c) in self.current_children(path) {
+    fn fill_missing(&self, path: &[u8], l: &mut Listing, next: &mut u32, extra: &mut Vec<Listing>) {
+        let mut unseen = self.current_children(path);
+        for r in &l.ents {
+            unseen.remove(&l.names[r.name_off as usize..][..r.name_len as usize]);
+        }
+        for (name, c) in unseen {
             let (kind, size, mtime, descend) = match c {
                 Some(c) => {
                     let c = c as usize;
@@ -425,19 +457,18 @@ impl Live {
                 }
             };
             let child = if descend {
-                let c = *next;
+                let id = *next;
                 *next += 1;
-                more.extend(self.listings_from_index(&join(path, &name), c, next));
-                c
+                let mut sub = Listing { id, ..Listing::default() };
+                self.fill_missing(&join(path, &name), &mut sub, next, extra);
+                extra.push(sub);
+                id
             } else {
                 NONE
             };
             l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child });
             l.names.extend_from_slice(&name);
         }
-        let mut out = vec![l];
-        out.extend(more);
-        out
     }
 
     /// Add an entry and, if it is a directory, its subtree (`scan`, read
@@ -543,6 +574,22 @@ pub fn stat_pool() -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new().num_threads(12).start_handler(|_| crate::no_materialize()).build().unwrap()
 }
 
+fn failed_paths(scan: &[Listing], failed: &[u32], root: &[u8]) -> HashMap<u32, Vec<u8>> {
+    let mut failed: std::collections::HashSet<_> = failed.iter().copied().collect();
+    let mut paths = HashMap::new();
+    if failed.remove(&0) {
+        paths.insert(0, root.to_vec());
+    }
+    if !failed.is_empty() {
+        for_each_path(scan, root, |p, r| {
+            if r.child != NONE && failed.contains(&r.child) {
+                paths.insert(r.child, p);
+            }
+        });
+    }
+    paths
+}
+
 /// Visit every entry of a scan with its full path.
 pub fn for_each_path(ls: &[Listing], root: &[u8], mut f: impl FnMut(Vec<u8>, &RawEnt)) {
     let mut by_id: HashMap<u32, &Listing> = HashMap::with_capacity(ls.len());
@@ -589,10 +636,14 @@ fn subtree_bounds(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 pub fn lstat(path: &[u8]) -> Option<OEnt> {
-    let c = std::ffi::CString::new(path).ok()?;
+    try_lstat(path).ok()
+}
+
+fn try_lstat(path: &[u8]) -> std::io::Result<OEnt> {
+    let c = std::ffi::CString::new(path)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     let kind = match st.st_mode & libc::S_IFMT {
         libc::S_IFREG => walk::KIND_FILE,
@@ -600,7 +651,7 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     };
-    Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+    Ok(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
 }
 
 #[cfg(test)]
@@ -718,5 +769,81 @@ mod tests {
         live.apply_dir(&root, true);
         let _ = std::fs::remove_dir_all(&d);
         assert!(!alive(&live, &file), "a listed folder kept a deleted child");
+    }
+
+    #[test]
+    fn flat_listing_retries_an_unreadable_new_subtree() {
+        let (d, root, mut live) = sub_with_file("flat-new");
+        let nested = d.join("new/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("file"), b"new").unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        live.apply_dir(&root, false);
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = join(&root, b"new/nested");
+        assert!(alive(&live, &path));
+        assert!(!alive(&live, &join(&path, b"file")));
+        assert_eq!(live.stale, [(path.clone(), true)]);
+        live.apply_dir(&path, true);
+        assert!(alive(&live, &join(&path, b"file")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn partial_scan_keeps_new_children() {
+        let (d, root, mut live) = sub_with_file("partial-new");
+        std::fs::create_dir_all(d.join("new")).unwrap();
+        std::fs::write(d.join("new/fresh.txt"), b"fresh").unwrap();
+        let mut f = live.fetch(&root, true);
+        let scan = &f.scans[&root];
+        let child = join(&root, b"new");
+        let fresh = join(&child, b"fresh.txt");
+        let mut child_id = None;
+        let mut observed = false;
+        for_each_path(scan, &root, |p, r| {
+            if p == child {
+                child_id = Some(r.child);
+            }
+            if p == fresh {
+                observed = true;
+            }
+        });
+        assert!(observed);
+        // Simulate listing failure after fresh.txt has been read.
+        f.failed.push(child_id.unwrap());
+        live.apply(f);
+        assert_eq!(live.stale, [(child.clone(), true)]);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(alive(&live, &join(&root, b"sub/file")));
+        assert!(alive(&live, &child));
+        assert!(alive(&live, &fresh), "successfully read entry disappeared on partial listing");
+    }
+
+    #[test]
+    fn partial_root_preserves_unseen_children_until_a_complete_listing() {
+        for recursive in [true, false] {
+            let (d, root, mut live) = sub_with_file("partial-root");
+            let old = join(&root, b"sub/file");
+            std::fs::remove_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("new"), b"new").unwrap();
+            let mut f = live.fetch(&root, recursive);
+            f.failed.push(0);
+            live.apply(f);
+            assert!(alive(&live, &old));
+            assert!(alive(&live, &join(&root, b"new")));
+            assert_eq!(live.stale, [(root.clone(), recursive)]);
+
+            // A positive observation of a replacement wins over a stale directory.
+            std::fs::write(d.join("sub"), b"file").unwrap();
+            let mut f = live.fetch(&root, recursive);
+            f.failed.push(0);
+            live.apply(f);
+            assert!(!alive(&live, &old));
+            assert_eq!(live.over[&join(&root, b"sub")].kind & 3, walk::KIND_FILE);
+            std::fs::remove_file(d.join("new")).unwrap();
+            live.apply_dir(&root, recursive);
+            assert!(!alive(&live, &join(&root, b"new")));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 }
