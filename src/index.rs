@@ -52,7 +52,6 @@ enum Sec {
     Zones,
 }
 const NSEC: usize = 24;
-const EXT_SLOTS: usize = 256;
 #[rustfmt::skip]
 const SEC_NAMES: [&str; NSEC] = [
     "NameBits", "NameBase", "NameOff", "Names", "EntName", "Kind", "Parent", "ParentRank", "ParentMap", "Size", "Mtime", "DirEntry",
@@ -70,6 +69,7 @@ pub struct Index {
     pub words: usize,
     bits_len: usize,
     zones_len: usize,
+    ext_slots: usize,
     /// Words of the per-64 `Parent` and `ParentRank` arrays.
     n64: usize,
     /// Entries of `ParentMap`.
@@ -430,11 +430,9 @@ impl Index {
     // Per distinct name, its extension as an `ext_table` slot: 0 none, 255
     // one not in the table.
     sec!(name_ext, Sec::NameExt, u8, u);
-    // The `EXT_SLOTS - 2` most common extensions among the names, lowercased:
-    // slot `i` is `[len, bytes..]` (slots 0 and 255 unused).
-    pub fn ext_table(&self) -> &[[u8; 16]] {
-        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.off[Sec::Exts as usize]) as *const [u8; 16], EXT_SLOTS) }
-    }
+    // The EXT_SLOTS most common extensions among the names, lowercased: slot
+    // i is `[len, bytes..]` (slot 0 and 255 unused).
+    sec!(ext_table, Sec::Exts, [u8; 16], ext_slots);
 
     /// The `name_ext` slot of extension `e` (lowercase): 255 if it is not
     /// in the table (names with such an extension have to be read).
@@ -921,6 +919,7 @@ impl Index {
             words,
             bits_len: words * NBITMAPS,
             zones_len: n.div_ceil(ZONE),
+            ext_slots: 256,
             n64: n.div_ceil(64),
             blocks,
             name_shift,
@@ -1134,7 +1133,7 @@ fn checked_section_lens(n: usize, d: usize, u: usize, names_len: usize, blocks: 
         u,
         u.checked_mul(4)?,
         u,
-        EXT_SLOTS * 16,
+        256 * 16,
         z,
     ])
 }
