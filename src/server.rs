@@ -26,7 +26,7 @@ fn take_socket_lock(dir: &Path, as_agent: bool) -> Option<std::fs::File> {
     let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("socket.lock")).ok()?;
     if as_agent {
         // Keep the acquired lock through handoff, without a gap for another client.
-        stop_and_lock(dir, &lock, Duration::from_secs(30)).ok()?;
+        stop_and_lock(dir, &lock, Duration::from_secs(30)).inspect_err(|e| eprintln!("{} {e}", fsearch::query::now_secs())).ok()?;
     } else if !try_lock(&lock) {
         return None;
     }
