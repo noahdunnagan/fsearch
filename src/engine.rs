@@ -358,7 +358,7 @@ impl Engine {
             if let Some(l) = s.live.read().unwrap().as_ref() {
                 l.base.prefault();
             }
-            if owner && replay.is_some() {
+            if owner {
                 rescan_unskipped(&s);
             }
             apply_loop(&s, rx);
@@ -744,24 +744,12 @@ fn folder_listings(dir: &[u8]) -> Vec<Listing> {
     let comps: Vec<&[u8]> = dir.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
     let (mut out, mut path) = (Vec::new(), b"/".to_vec());
     for (i, &c) in comps.iter().enumerate() {
-        let Some(l) = walk::list_one(&path) else { return out };
-        let found = l.ents.iter().copied().find(|e| &l.names[e.name_off as usize..][..e.name_len as usize] == c);
+        let found = walk::list_one(&path).and_then(|l| l.ents.iter().copied().find(|e| &l.names[e.name_off as usize..][..e.name_len as usize] == c));
         let Some(e) = found else { return out };
         path = crate::live::join(&path, c);
         let descend = e.kind & 3 == KIND_DIR && e.kind & walk::FLAG_MOUNT == 0 && !walk::blocked(&path);
         let child = if descend { i as u32 + 1 } else { NONE };
-        let mut names = c.to_vec();
-        let mut ents = vec![RawEnt { name_off: 0, child, ..e }];
-        // Keep ancestor repo/ignore markers so early content indexing sees
-        // the same git repo root and ignore rules as the full index.
-        for s in &l.ents {
-            let nm = &l.names[s.name_off as usize..][..s.name_len as usize];
-            if nm != c && matches!(nm, b".git" | b".gitignore" | b".ignore") {
-                ents.push(RawEnt { name_off: names.len() as u32, child: NONE, ..*s });
-                names.extend_from_slice(nm);
-            }
-        }
-        out.push(Listing { id: i as u32, names, ents });
+        out.push(Listing { id: i as u32, names: c.to_vec(), ents: vec![RawEnt { name_off: 0, child, ..e }] });
         if !descend {
             return out;
         }
@@ -2035,27 +2023,6 @@ mod tests {
         drop(held);
         let _ = std::fs::remove_dir_all(&d);
         assert!(queued.is_err(), "follower buffered resync into content_tx: {queued:?}");
-    }
-
-    /// `folder_listings` on a subfolder inside a git repo includes ancestor
-    /// `.git` and `.gitignore` entries so early content indexing honors them.
-    #[test]
-    fn folder_listings_keeps_ancestor_git_and_ignore() {
-        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-early-git-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("repo/.git")).unwrap();
-        std::fs::write(d.join("repo/.gitignore"), "ignored.rs\n").unwrap();
-        std::fs::create_dir_all(d.join("repo/src")).unwrap();
-        std::fs::write(d.join("repo/src/kept.rs"), "fn main() {}\n").unwrap();
-        std::fs::write(d.join("repo/src/ignored.rs"), "fn skip() {}\n").unwrap();
-        let src = d.join("repo/src");
-        let ls = folder_listings(src.as_os_str().as_bytes());
-        let live = Live::new(Index::build(ls, 0, 0, d.as_os_str().as_bytes()));
-        let docs = content::wanted(&live, d.as_os_str().as_bytes(), src.as_os_str().as_bytes(), true);
-        let paths: Vec<Vec<u8>> = (0..docs.len()).map(|i| docs.path(i).to_vec()).collect();
-        let _ = std::fs::remove_dir_all(&d);
-        assert!(paths.iter().any(|p| p.ends_with(b"/kept.rs")), "missing kept.rs");
-        assert!(!paths.iter().any(|p| p.ends_with(b"/ignored.rs")), "early index ignored ancestor .gitignore");
     }
 
     /// Taking over before any `live` index exists (from `wait_for_index`) must
