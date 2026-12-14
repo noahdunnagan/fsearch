@@ -60,6 +60,8 @@ const SEC_NAMES: [&str; NSEC] = [
 
 pub struct Index {
     map: Mmap,
+    /// Device and inode of the mapped file. An in-memory build has no file.
+    pub(crate) file_id: Option<(u64, u64)>,
     pub n: usize,
     pub d: usize,
     /// Distinct names.
@@ -922,6 +924,7 @@ impl Index {
             synced_at: synced_at as u32,
             off,
             map,
+            file_id: None,
             plan: std::sync::OnceLock::new(),
             counts: std::sync::OnceLock::new(),
             top_prior: std::sync::OnceLock::new(),
@@ -951,8 +954,22 @@ impl Index {
     }
 
     pub fn load(path: &Path) -> Option<Index> {
+        Self::load_if_changed(path, None)
+    }
+
+    /// Saves replace the file by rename. Check the very file we map, so a
+    /// concurrent rename can't give one snapshot another one's identity.
+    pub(crate) fn load_if_changed(path: &Path, previous: Option<(u64, u64)>) -> Option<Index> {
+        use std::os::unix::fs::MetadataExt;
         let f = std::fs::File::open(path).ok()?;
-        Index::from_map(unsafe { Mmap::map(&f) }.ok()?)
+        let meta = f.metadata().ok()?;
+        let file_id = Some((meta.dev(), meta.ino()));
+        if file_id == previous {
+            return None;
+        }
+        let mut idx = Index::from_map(unsafe { Mmap::map(&f) }.ok()?)?;
+        idx.file_id = file_id;
+        Some(idx)
     }
 
     pub fn bytes(&self) -> usize {

@@ -349,25 +349,14 @@ impl Engine {
                 // (A save from before event ids were stamped: from now.)
                 let from = if owner && from == 0 { fsevents::current_id() } else { from };
                 let head = fsevents::current_id();
-                if from > head {
-                    // fseventsd re-based its journal below the saved id (the
-                    // saved id then sits in the future): replaying from it
-                    // delivers nothing. Treat it as lost history: relist the
-                    // folders that changed since the save, and re-stamp the
-                    // id so the next save is replayable again.
-                    log(format!("saved event id {from} is ahead of the journal head {head}: relisting folders changed since the save"));
-                    s.watch(head);
-                    s.live.write().unwrap().as_mut().unwrap().event_id = head;
-                    relist_changed(&s, "event ids re-based below our save", 0);
-                } else {
-                    s.watch(from);
-                }
+                start_replay(&s, owner, from, head, |id| s.watch(id));
+            } else if let Some(z) = walk::LAZY.get()
+                && let Some(l) = s.live.read().unwrap().as_ref()
+            {
+                z.seed(&l.base);
             }
             if let Some(l) = s.live.read().unwrap().as_ref() {
                 l.base.prefault();
-                if let Some(z) = walk::LAZY.get() {
-                    z.seed(&l.base);
-                }
             }
             if owner {
                 rescan_unskipped(&s);
@@ -601,11 +590,10 @@ impl Shared {
     /// (replaying FSEvents from it) and content segment changes.
     fn follow(&self) {
         let path = self.dir.join("index.bin");
-        let saved = Index::saved_event_id(&path).unwrap_or(0);
-        let ours = self.live.read().unwrap().as_ref().map_or(0, |l| l.base.event_id);
-        if saved > ours
-            && let Some(base) = Index::load(&path)
-        {
+        // A restoration can keep the event id unchanged, and a rebase can
+        // lower it. Only restart replay when the file itself was replaced.
+        let ours = self.live.read().unwrap().as_ref().and_then(|l| l.base.file_id);
+        if let Some(base) = Index::load_if_changed(&path, ours) {
             log(format!("following the owner's save: {} entries, replaying since {}", base.n, base.event_id));
             if let Some(z) = walk::LAZY.get() {
                 z.seed(&base);
@@ -620,6 +608,33 @@ impl Shared {
             *seen = changed;
             *self.content.write().unwrap() = Content::open_shared(cdir);
         }
+    }
+}
+
+fn start_replay(s: &Shared, owner: bool, from: u64, head: u64, watch: impl FnOnce(u64)) {
+    // Seed cachedir tags before `relist_changed` so folders whose tag was
+    // removed while away stay forgotten rather than being re-seeded from base.
+    if let Some(z) = walk::LAZY.get()
+        && let Some(l) = s.live.read().unwrap().as_ref()
+    {
+        z.seed(&l.base);
+    }
+    if from > head {
+        // fseventsd re-based its journal below the saved id (the
+        // saved id then sits in the future): replaying from it
+        // delivers nothing. Treat it as lost history: relist the
+        // folders that changed since the save, and re-stamp the
+        // id so the next save is replayable again.
+        log(format!("saved event id {from} is ahead of the journal head {head}: relisting folders changed since the save"));
+        watch(head);
+        s.live.write().unwrap().as_mut().unwrap().event_id = head;
+        relist_changed(s, "event ids re-based below our save", 0);
+        if owner {
+            s.save_requested.store(true, Ordering::Relaxed);
+            let _ = s.wake.send(Vec::new());
+        }
+    } else {
+        watch(from);
     }
 }
 
@@ -639,8 +654,23 @@ fn try_upgrade(s: &Arc<Shared>) -> bool {
     }
     s.owner.store(true, Ordering::Relaxed);
     log("took over the index from a previous owner");
-    *s.content.write().unwrap() = Content::open(s.dir.join("content"));
-    rescan_unskipped(s);
+    // Load the previous owner's last save before compacting this process's
+    // older base and overlay over it. (Before `live` exists, from
+    // `wait_for_index`, the caller loads index.bin itself.)
+    if s.live.read().unwrap().is_some() {
+        s.follow();
+    }
+    let content = Content::open(s.dir.join("content"));
+    if content.segs.is_empty() {
+        s.content_ready.store(false, Ordering::Release);
+    }
+    *s.content.write().unwrap() = content;
+    // Only restore previously skipped folders when taking over an already
+    // loaded index; when upgrading inside `wait_for_index` before `full_build`,
+    // `full_build` will crawl the disk itself.
+    if s.live.read().unwrap().is_some() {
+        rescan_unskipped(s);
+    }
     start_content(s);
     true
 }
@@ -1018,7 +1048,9 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         std::mem::take(&mut live.trees)
     };
     let n = dirs.len();
-    let _ = shared.content_tx.send((dirs, trees));
+    if shared.owner() {
+        let _ = shared.content_tx.send((dirs, trees));
+    }
     shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
     log(format!(
         "FSEvents lost track of / ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
@@ -1340,9 +1372,11 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                 live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
                 trees.append(&mut live.trees);
             }
-            let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
-            trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            if shared.owner() {
+                let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
+                trees.extend(rec.into_iter().map(|(p, _)| p));
+                let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            }
         }
         // A lazy unit flushes once quiet (or once too old): its folders go
         // through the same fetch-under-read-lock, apply-under-write-lock
@@ -1372,9 +1406,11 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                 live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
                 trees.append(&mut live.trees);
             }
-            let (rec, flat): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, r)| *r);
-            trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            if shared.owner() {
+                let (rec, flat): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, r)| *r);
+                trees.extend(rec.into_iter().map(|(p, _)| p));
+                let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            }
         } else if !had_dirs {
             // A wake that applied nothing — the floor may still have
             // risen: the watermark catches up to what arrived.
@@ -1906,5 +1942,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         assert!(s.owner.load(Ordering::Relaxed));
         assert!(saved.lookup(folder.join("f.txt").as_os_str().as_bytes()).is_some(), "saved before the restoration was applied");
+    }
+
+    /// Rebase recovery (`from > head`) must schedule a save for the owner and
+    /// seed `LAZY` before `relist_changed`, so a removed `CACHEDIR.TAG` stays
+    /// forgotten rather than being re-seeded from the old base index.
+    #[test]
+    fn rebase_requests_save_and_forgets_removed_cachedir() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-rebase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let cached = d.join("cached");
+        std::fs::create_dir_all(&cached).unwrap();
+        let mut ls = above(&cached);
+        ls.last_mut().unwrap().names = b"CACHEDIR.TAG".to_vec();
+        ls.last_mut().unwrap().ents.push(RawEnt { name_off: 0, name_len: 12, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        let _ = walk::LAZY.set(walk::LazyDirs::build(b"/h", false));
+        let synced = crate::query::now_secs() + SYNC_MARGIN - 10;
+        let (s, _rx) = owner(&d, Index::build(ls, 500, synced, b"/h"));
+        let mut watched = None;
+        start_replay(&s, true, 500, 100, |id| watched = Some(id));
+        let cached_bytes = cached.as_os_str().as_bytes().to_vec();
+        let still_cached = walk::LAZY.get().unwrap().cachedir.read().unwrap().contains(&cached_bytes);
+        walk::LAZY.get().unwrap().cachedir.write().unwrap().remove(&cached_bytes);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(watched, Some(100));
+        assert_eq!(s.live.read().unwrap().as_ref().unwrap().event_id, 100);
+        assert!(s.save_requested.load(Ordering::Relaxed), "owner rebase recovery must schedule a save");
+        assert!(!still_cached, "removed CACHEDIR.TAG was re-seeded after relist_changed");
+    }
+
+    /// A follower whose pre-rebase index holds a higher `event_id` than the
+    /// owner's post-rebase save must still reload the new snapshot.
+    #[test]
+    fn follower_reloads_after_downward_rebase() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-follow-rebase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let rebased_id = fsevents::current_id();
+        let pre_rebase_id = rebased_id + 1000;
+        let (s, _rx) = owner(&d, Index::build(above(&d), pre_rebase_id, 0, b"/h"));
+        s.owner.store(false, Ordering::Relaxed);
+        Index::build(above(&d), rebased_id, 0, b"/h").save(&d.join("index.bin")).unwrap();
+        s.follow();
+        let loaded_id = s.live.read().unwrap().as_ref().unwrap().base.event_id;
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(loaded_id, rebased_id, "follower failed to reload owner save after downward rebase");
+    }
+
+    /// A follower does not own the content index and must not buffer resync
+    /// tuples into `content_tx` (whose receiver is never started).
+    #[test]
+    fn follower_does_not_queue_content_resyncs() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-follower-content-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, u32::MAX, b"/h"));
+        // Hold a second lock on daemon.lock so `try_upgrade` cannot flip owner.
+        let held = std::fs::File::open(d.join("daemon.lock")).unwrap();
+        assert!(try_lock(&held));
+        s.owner.store(false, Ordering::Relaxed);
+        let crx = s.content_rx.lock().unwrap().take().unwrap();
+
+        relist_changed(&s, "test", 0);
+        let (seen, loop_has_it) = std::sync::mpsc::channel();
+        s.on_change.write().unwrap().push(Box::new(move |_| {
+            let _ = seen.send(());
+        }));
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        let event = |path: &[u8], id| fsevents::Event { path: path.to_vec(), flags: 0, id, stream: 0 };
+        s.wake.send(vec![event(b"/nonexistent-fsearch-fc/a", 101)]).unwrap();
+        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Send a second batch so the first iteration's post-apply `content_tx`
+        // send (if any) has definitely completed.
+        s.wake.send(vec![event(b"/nonexistent-fsearch-fc/b", 102)]).unwrap();
+        loop_has_it.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let queued = crx.try_recv();
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(queued.is_err(), "follower buffered resync into content_tx: {queued:?}");
+    }
+
+    /// Taking over before any `live` index exists (from `wait_for_index`) must
+    /// not queue `rescan_unskipped` ahead of `full_build`, and must reset
+    /// `content_ready` when no content segments exist yet.
+    #[test]
+    fn try_upgrade_before_live_skips_rescan_and_resets_content_ready() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-upgrade-nolive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let folder = d.join("restored");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(d.join(SKIPPED), [folder.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        *s.live.write().unwrap() = None;
+        s.owner.store(false, Ordering::Relaxed);
+        // Take content_rx so start_content doesn't spawn a thread in this test.
+        let _crx = s.content_rx.lock().unwrap().take();
+        assert!(try_upgrade(&s));
+        let queued = rx.try_recv();
+        let ready = s.content_ready.load(Ordering::Acquire);
+        let save_req = s.save_requested.load(Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(queued.is_err(), "try_upgrade before live queued spurious rescan_unskipped events");
+        assert!(!save_req, "try_upgrade before live requested spurious save");
+        assert!(!ready, "try_upgrade left content_ready=true with 0 segments");
+    }
+
+    /// The owner saves and exits within one maintain pass: the follower
+    /// upgrades before `follow()` runs, so `try_upgrade` must load that save
+    /// first rather than compact its older memory over it.
+    #[test]
+    fn try_upgrade_follows_the_owners_last_save() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-upgrade-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (s, _rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        s.owner.store(false, Ordering::Relaxed);
+        let _crx = s.content_rx.lock().unwrap().take();
+        let mut ls = above(&d);
+        ls.last_mut().unwrap().names = b"owner-only.txt".to_vec();
+        ls.last_mut().unwrap().ents.push(RawEnt { name_off: 0, name_len: 14, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        let saved_id = fsevents::current_id();
+        Index::build(ls, saved_id, 0, b"/h").save(&d.join("index.bin")).unwrap();
+        assert!(try_upgrade(&s));
+        let (id, found) = {
+            let g = s.live.read().unwrap();
+            let l = g.as_ref().unwrap();
+            (l.base.event_id, l.base.lookup(d.join("owner-only.txt").as_os_str().as_bytes()).is_some())
+        };
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(id, saved_id, "upgraded without loading the owner's last save");
+        assert!(found, "the owner's last save is missing after the upgrade");
+    }
+
+    /// Restoring previously inaccessible files can produce a new snapshot
+    /// without advancing the journal. The next compaction must retain it.
+    #[test]
+    fn takeover_keeps_a_replacement_with_the_same_event_id() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-same-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("index.bin");
+        let id = fsevents::current_id().max(1);
+        Index::build(above(&d), id, 0, b"/h").save(&path).unwrap();
+        let (s, _rx) = owner(&d, Index::load(&path).unwrap());
+        s.owner.store(false, Ordering::Relaxed);
+        let _crx = s.content_rx.lock().unwrap().take();
+        std::fs::write(d.join(SKIPPED), b"").unwrap();
+
+        // Polling the same file should leave the stream and overlay alone.
+        s.follow();
+        assert_eq!(s.streams.load(Ordering::Relaxed), 0);
+        let file = d.join("restored.txt");
+        std::fs::write(&file, b"").unwrap();
+        let mut ls = above(&d);
+        let last = ls.last_mut().unwrap();
+        last.names = b"restored.txt".to_vec();
+        last.ents.push(RawEnt { name_off: 0, name_len: last.names.len() as u16, kind: walk::KIND_FILE, size: 0, mtime: 0, child: NONE });
+        Index::build(ls, id, 0, b"/h").save(&path).unwrap();
+        assert!(try_upgrade(&s));
+        compact(&s);
+        let saved = Index::load(&path).unwrap();
+        *s.stream.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(saved.lookup(file.as_os_str().as_bytes()).is_some(), "compaction lost the restored file");
     }
 }
