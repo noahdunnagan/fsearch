@@ -206,6 +206,28 @@ fn run(v: &Value, cx: &Ctx) -> Result<Reply, String> {
             engine.save();
             Ok(Reply::Value(json!({"ok": true, "scheduled": true})))
         }
+        "rescan" => {
+            // `paths` is optional: absent or empty means the whole disk.
+            // Expand `~` the same way queries do, and keep absolute paths.
+            let paths: Vec<PathBuf> = match v.get("paths") {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|p| {
+                        let expanded = if p == "~" || p.starts_with("~/") {
+                            format!("{}{}", std::env::var("HOME").unwrap_or_default(), &p[1..])
+                        } else {
+                            p.to_string()
+                        };
+                        PathBuf::from(expanded)
+                    })
+                    .collect(),
+                Some(Value::String(s)) => vec![PathBuf::from(s)],
+                _ => Vec::new(),
+            };
+            let started = engine.rescan(paths);
+            Ok(Reply::Value(json!({ "ok": true, "started": started, "busy": !started })))
+        }
         _ if is_grep => grep(v, cx).map(Reply::Value),
         "open" => {
             // An editor or agent opened these: they rank higher for a while.

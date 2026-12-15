@@ -19,6 +19,7 @@ const USAGE: &str = "usage:
   fsearch mcp                   MCP server on stdin/stdout, for coding agents
   fsearch serve                 run the daemon in the foreground
   fsearch status
+  fsearch rescan [path...]         re-scan folders (whole disk if no paths)
   fsearch install [--login]      copy to ~/.local/bin; --login also starts the daemon at login
                                 (needs Full Disk Access granted to ~/.local/bin/fsearch)
   fsearch uninstall             remove the login agent (keeps the index)
@@ -56,6 +57,10 @@ fn main() {
         Some("stdio") => stdio(),
         Some("mcp") => mcp::run(data_dir()),
         Some("status") => print_one(&serde_json::json!({"op": "status"}), true),
+        Some("rescan") => {
+            let paths: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+            print_one(&serde_json::json!({"op": "rescan", "paths": paths}), true)
+        }
         Some("version" | "--version") => println!("fsearch {}", env!("CARGO_PKG_VERSION")),
         Some("bench") => bench(&args[1..].join(" ")),
         Some("install") => install(args.iter().any(|a| a == "--login")),
