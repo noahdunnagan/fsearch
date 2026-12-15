@@ -2,3 +2,6 @@ target/
 .probe/
 .livetest/
 .replaytest/
+
+# local-only helper, not part of the repo
+local-build.sh
