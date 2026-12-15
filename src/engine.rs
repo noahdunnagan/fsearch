@@ -82,6 +82,8 @@ pub struct Status {
     pub full_disk_access: bool,
     /// Writes the index files (false: following another process's).
     pub owner: bool,
+    /// A manual rescan is queued or running.
+    pub rescanning: bool,
 }
 
 /// A folder listed on its own on the first run (see `Shared::with_names`).
@@ -108,6 +110,12 @@ struct Shared {
     /// Wakes the apply loop; an empty batch is a no-op wake-up.
     wake: Sender<Vec<fsevents::Event>>,
     save_requested: AtomicBool,
+    /// A manual rescan is queued or being applied; another is refused so
+    /// two disk crawls never stack on top of each other.
+    rescanning: AtomicBool,
+    /// A rescan of the whole disk was asked for: the apply loop relists at
+    /// once instead of going through the rate-limited root-event path.
+    rescan_all: AtomicBool,
     content_tx: Sender<Resync>,
     content_rx: Mutex<Option<Receiver<Resync>>>,
     content_pending: AtomicUsize,
@@ -287,6 +295,8 @@ impl Engine {
             dir,
             wake: tx,
             save_requested: AtomicBool::new(false),
+            rescanning: AtomicBool::new(false),
+            rescan_all: AtomicBool::new(false),
             content_tx: ctx,
             content_rx: Mutex::new(Some(crx)),
             content_pending: AtomicUsize::new(0),
@@ -484,6 +494,7 @@ impl Engine {
             content_pending: self.s.content_pending.load(Ordering::Relaxed),
             full_disk_access: walk::SKIP.get().is_none(),
             owner: self.s.owner(),
+            rescanning: self.s.rescanning.load(Ordering::Relaxed),
         }
     }
 
@@ -496,6 +507,49 @@ impl Engine {
     pub fn save(&self) {
         self.s.save_requested.store(true, Ordering::Relaxed);
         let _ = self.s.wake.send(Vec::new());
+    }
+
+    /// Re-scan folders from the disk. `paths` empty means the whole disk.
+    ///
+    /// Each path is sent to the apply loop as a `MUST_SCAN_SUBDIRS` event:
+    /// the loop re-lists that subtree and diffs it against the index, which
+    /// removes entries that vanished since the last FSEvents update. The
+    /// root path is handled as `Applied::Rebuild` (a full crawl).
+    ///
+    /// This is independent of the `skipped` file: no state is read or
+    /// written there, and no Full Disk Access decision is changed. A rescan
+    /// already queued or running makes this return `false`; callers must not
+    /// stack another crawl on top of it.
+    pub fn rescan(&self, paths: Vec<PathBuf>) -> bool {
+        if self
+            .s
+            .rescanning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let all = paths.is_empty();
+        let events: Vec<fsevents::Event> = if all {
+            self.s.rescan_all.store(true, Ordering::Release);
+            Vec::new()
+        } else {
+            paths
+                .into_iter()
+                .map(|p| {
+                    let path = crate::live::normalize(p.as_os_str().as_bytes());
+                    if path == b"/" {
+                        self.s.rescan_all.store(true, Ordering::Release);
+                    }
+                    fsevents::Event { path, flags: MUST_SCAN_SUBDIRS, id: 0, stream: 0 }
+                })
+                .collect()
+        };
+        if self.s.wake.send(events).is_err() {
+            self.s.rescanning.store(false, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     /// Have `f` told the folders each batch of disk changes touched (true:
@@ -1203,6 +1257,13 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     // Churn folders' pending changes, batched by lazy unit.
     let mut lazy = Lazy::default();
     loop {
+        // A manual full rescan: relist every folder now, without the
+        // rate-limited root-event path or the cooldown of an FSEvents gap.
+        if shared.rescan_all.swap(false, Ordering::AcqRel) {
+            relist_changed(shared, "manual rescan", 0);
+            shared.rescanning.store(false, Ordering::Release);
+            continue;
+        }
         let mut wait = if gap.is_some() && relist_due.is_none() { Duration::from_millis(250) } else { Duration::from_secs(60) };
         if let Some(w) = pace.wait(Instant::now()) {
             wait = wait.min(w);
@@ -1236,6 +1297,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         // The owner wrote the index files: a follower picks that up now
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));
+        // An id-0 MUST_SCAN_SUBDIRS event is one we queued from `rescan`,
+        // never from FSEvents (whose ids start above 0).
+        let manual_rescan = events.iter().any(|e| e.id == 0 && e.flags & MUST_SCAN_SUBDIRS != 0 && e.path != b"/");
         let (mut rebuild, mut root_flags, had_events) = (false, 0, !events.is_empty());
         if had_events {
             last_events = Instant::now();
@@ -1343,6 +1407,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
             trees.extend(rec.into_iter().map(|(p, _)| p));
             let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            if manual_rescan {
+                shared.rescanning.store(false, Ordering::Release);
+            }
         }
         // A lazy unit flushes once quiet (or once too old): its folders go
         // through the same fetch-under-read-lock, apply-under-write-lock
@@ -1508,6 +1575,23 @@ mod tests {
         e
     }
 
+    /// A manual rescan refuses to stack: only one can be queued at a time.
+    /// An empty path list asks the apply loop for a whole-disk relist.
+    #[test]
+    fn rescan_does_not_stack() {
+        let e = follower("rescan", "/h");
+        assert!(e.rescan(vec![PathBuf::from("/h/one"), PathBuf::from("/h/two")]));
+        assert!(e.s.rescanning.load(Ordering::Relaxed));
+        assert!(!e.rescan(vec![PathBuf::from("/h/three")]), "second rescan must be busy");
+        assert!(!e.s.rescan_all.load(Ordering::Relaxed), "path rescans are not a full relist");
+        // Reset by hand: no apply loop runs in a follower, so nothing
+        // clears it. A real daemon's loop does after the folders are listed.
+        e.s.rescanning.store(false, Ordering::Release);
+        assert!(e.rescan(Vec::new()));
+        assert!(e.s.rescan_all.load(Ordering::Relaxed), "no paths means whole disk");
+        assert!(!e.rescan(Vec::new()), "full rescan must be busy too");
+    }
+
     /// Home written with a trailing slash is home: content scope and the
     /// gated folders compare paths to it.
     #[test]
@@ -1648,6 +1732,8 @@ mod tests {
             dir: d.to_path_buf(),
             wake: tx,
             save_requested: AtomicBool::new(false),
+            rescanning: AtomicBool::new(false),
+            rescan_all: AtomicBool::new(false),
             content_tx: ctx,
             content_rx: Mutex::new(Some(crx)),
             content_pending: AtomicUsize::new(0),
